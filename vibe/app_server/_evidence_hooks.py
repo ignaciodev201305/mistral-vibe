@@ -9,7 +9,12 @@ from mistralai.vibe.harness._tool_result_text import structured_content_text
 import mistralai_vibe_local_harness.protocol as hp
 from mistralai_vibe_local_harness.vibe import CompiledHooks, HookContext
 from vibe.app_server._evidence_completion import EvidenceCompletion
-from vibe.app_server._hook_runner import INJECTED_META_KEY
+from vibe.app_server._hook_runner import (
+    HOOK_CONTEXT_META_KEY,
+    INJECTED_META_KEY,
+    OMIT_FROM_CUT_META_KEY,
+)
+from vibe.app_server._requirement_trace import REQUIREMENTS_BINDING_ID
 from vibe.observability.logging import logger
 
 _TOOL = "builtin:evidence_tool"
@@ -27,6 +32,16 @@ If blocked, unable to verify, or any issue remains, explain it in your answer an
 For questions after editing, use partial and name the missing input. Omit the line for ordinary conversation."""
 
 
+_TRACE_INSTRUCTIONS = """For implementation answers, add a requirements array to the final evidence JSON.
+Include one row per ID below. Example row:
+{"id":"R1","files":["src/a.py"],"checks":["ID"],"evidence":"test_a PASSED","pending":[]}
+Use the exact edited paths and IDs from top-level checks. Quote a distinct complete
+stdout line proving each criterion. Use verbose tests when appropriate. Explain the
+mapping in your answer. If implementation or verification is incomplete, report partial,
+list pending work in the row, and use [] for absent files or checks and "" for absent evidence.
+A suite total cannot establish specific behavior. The criteria below quote the request."""
+
+
 class _SessionEvidence:
     """A local session runs one main turn at a time. Never reuse a cancelled turn."""
 
@@ -40,6 +55,41 @@ class _SessionEvidence:
             self._key = key
             self._policy = EvidenceCompletion()
         return self._policy
+
+    async def start(
+        self, event: hp.RustPreAgentTurnHookInput, context: HookContext
+    ) -> hp.RustPreAgentTurnHookResult:
+        from vibe.app_server._requirement_sources import extract_requirements
+
+        content = list(event.user_content)
+        if (
+            event.input_kind == "user"
+            and context.parent_session_id is None
+            and (context.agent is None or context.agent.main)
+        ):
+            prompt = "\n".join(
+                block.text
+                for block in content
+                if isinstance(block, hp.RustTextContentBlock)
+                and not (block.meta or {}).get(HOOK_CONTEXT_META_KEY)
+            )
+            sources = extract_requirements(prompt)
+            if sources:
+                self._key = (context.session_id, context.turn_id)
+                self._policy = EvidenceCompletion(requirements=sources)
+                criteria = "\n".join(f"{key}: {text}" for key, text in sources.items())
+                content.append(
+                    hp.RustTextContentBlock.model_validate({
+                        "text": f"{_TRACE_INSTRUCTIONS}\n{criteria}",
+                        "_meta": {
+                            HOOK_CONTEXT_META_KEY: True,
+                            OMIT_FROM_CUT_META_KEY: True,
+                        },
+                    })
+                )
+        return hp.RustPreAgentTurnHookResult(
+            output=hp.RustPreAgentTurnContinue(user_content=content)
+        )
 
     async def record(
         self, event: hp.RustPostToolCallHookInput, context: HookContext
@@ -135,10 +185,31 @@ def _accept() -> hp.RustPostAgentTurnHookResult:
     )
 
 
-def with_evidence_hooks(hooks: CompiledHooks) -> CompiledHooks:
+def with_evidence_hooks(
+    hooks: CompiledHooks, *, trace_requirements: bool = False
+) -> CompiledHooks:
     session = _SessionEvidence()
     order = max((b.order for b in hooks.bindings), default=-1) + 1
     selector = hp.RustAlwaysHookSelector()
+    if trace_requirements:
+        binding = hp.RustHarnessHookBinding(
+            id=REQUIREMENTS_BINDING_ID,
+            point="pre_agent_turn",
+            order=order,
+            selector=selector,
+        )
+        hooks = replace(
+            hooks,
+            bindings=(*hooks.bindings, binding),
+            handlers=replace(
+                hooks.handlers,
+                pre_agent_turn={
+                    **hooks.handlers.pre_agent_turn,
+                    REQUIREMENTS_BINDING_ID: session.start,
+                },
+            ),
+        )
+        order += 1
     # A plain post-agent handler tells Runtime to withhold provisional text
     # until the candidate is accepted, including when the marker is stripped.
     return replace(

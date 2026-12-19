@@ -2323,7 +2323,10 @@ class HarnessProcess:
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
         evidence_hooks = None
-        if runtime_type == "local" and os.getenv("VIBE_EVIDENCE_COMPLETION") == "1":
+        trace_requirements = os.getenv("VIBE_REQUIREMENT_TRACEABILITY") == "1"
+        if runtime_type == "local" and (
+            trace_requirements or os.getenv("VIBE_EVIDENCE_COMPLETION") == "1"
+        ):
             from vibe.app_server import _evidence_hooks as evidence_hooks
 
         from mistralai_vibe_local_harness.protocol import (
@@ -3719,7 +3722,9 @@ class HarnessProcess:
             client_hook_strict_count = 0
             client_hook_fail_open_count = 0
         if evidence_hooks is not None:
-            hooks = evidence_hooks.with_evidence_hooks(hooks)
+            hooks = evidence_hooks.with_evidence_hooks(
+                hooks, trace_requirements=trace_requirements
+            )
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None
         if capabilities.plugins and config.session_logging.enabled:

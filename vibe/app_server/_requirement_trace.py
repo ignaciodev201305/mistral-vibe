@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+REQUIREMENTS_BINDING_ID = "builtin:requirement_sources"
+
+
+class RequirementResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+    id: str
+    files: list[str]
+    checks: list[str]
+    evidence: str
+    pending: list[str]
+
+
+class RequirementTrace:
+    def __init__(self, sources: Mapping[str, str]) -> None:
+        self.sources = dict(sources)
+        self.files: set[str] = set()
+        self._outputs: dict[str, set[int]] = {}
+
+    def edited(self, path: object) -> None:
+        if isinstance(path, str) and path:
+            self.files.add(path)
+        self.invalidate()
+
+    def invalidate(self) -> None:
+        self._outputs.clear()
+
+    def checked(self, check: str, output: str) -> None:
+        # Keep only turn-local fingerprints. A report must quote a complete line,
+        # so two substrings of a suite total cannot stand in for two results.
+        self._outputs[check] = {
+            hash(line.strip()) for line in output.splitlines() if line.strip()
+        }
+
+    def validate(
+        self,
+        rows: list[RequirementResult],
+        status: Literal["partial", "verified"],
+        checks: list[str],
+    ) -> list[str]:
+        issues: list[str] = []
+        listed = set(checks)
+        seen: set[str] = set()
+        quotes: set[str] = set()
+        for row in rows:
+            if row.id not in self.sources or row.id in seen:
+                issues.append(f"Unknown or repeated requirement {row.id}.")
+                continue
+            seen.add(row.id)
+            if not self.files.issuperset(row.files):
+                issues.append(f"{row.id}: cite only files edited this turn.")
+            if row.pending:
+                if status == "verified" or not all(row.pending):
+                    issues.append(
+                        f"{row.id}: unresolved work must be reported as partial."
+                    )
+                if not row.checks and not row.evidence:
+                    continue
+            elif not row.files:
+                issues.append(f"{row.id}: missing implementation.")
+            if (
+                not row.checks
+                or not listed.issuperset(row.checks)
+                or not self._outputs.keys() >= set(row.checks)
+            ):
+                issues.append(f"{row.id}: cite only listed passing checks.")
+            elif not row.evidence or not any(
+                hash(row.evidence) in self._outputs.get(check, ())
+                for check in row.checks
+            ):
+                issues.append(f"{row.id}: quote a line from a current passing check.")
+            elif row.evidence in quotes:
+                issues.append(f"{row.id}: supply a distinct result for this criterion.")
+            quotes.add(row.evidence)
+        issues.extend(
+            f"Missing {key}: {text}"
+            for key, text in self.sources.items()
+            if key not in seen
+        )
+        return issues

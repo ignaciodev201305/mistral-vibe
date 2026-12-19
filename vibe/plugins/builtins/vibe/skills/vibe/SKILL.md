@@ -171,6 +171,19 @@ is off by default. It can request one correction, then reports incomplete
 verification if the answer still lacks evidence. It buffers assistant drafts and
 shell output until the hooks finish. It applies to local main sessions only.
 
+Set `VIBE_REQUIREMENT_TRACEABILITY=1` on the same process to include the
+completion checks above and track individual criteria. Both switches default
+to off. For implementation turns, Vibe numbers criteria in English or Spanish
+acceptance sections. Without such a section it looks for lists, then prose.
+Use an explicit acceptance list for predictable coverage. Instructions outside
+that section still apply but are not automatically tracked.
+
+For each criterion the model must link edited files to a distinct output line
+from a passing check, or report what remains unfinished. After an edit or a
+rejected answer, rerun checks before citing them again. Matching output shows
+that the check ran. Whether the check proves the requested behavior still
+depends on test quality. The mapping is scoped to the current local turn.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only

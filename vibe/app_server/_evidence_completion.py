@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from vibe.app_server._requirement_trace import RequirementResult, RequirementTrace
+
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
 # Only direct checks. Searching for a runner name anywhere would credit commands
@@ -53,6 +55,10 @@ class _Report(BaseModel):
     open: list[str]
 
 
+class _TracedReport(_Report):
+    requirements: list[RequirementResult]
+
+
 @dataclass(frozen=True)
 class Decision:
     action: Literal["accept", "replace", "retry"]
@@ -61,7 +67,8 @@ class Decision:
 
 
 class EvidenceCompletion:
-    def __init__(self) -> None:
+    def __init__(self, requirements: Mapping[str, str] | None = None) -> None:
+        self._trace = RequirementTrace(requirements) if requirements else None
         self._edited = False
         self._checks: dict[str, bool] = {}
         self._failed: dict[str, str] = {}
@@ -76,6 +83,8 @@ class EvidenceCompletion:
         failed: bool,
     ) -> bool:
         if name in {"write_file", "edit", "search_replace"} and not failed:
+            if self._trace is not None:
+                self._trace.edited(arguments.get("path") or arguments.get("file_path"))
             self._edited = True
             self._checks.clear()
         command = arguments.get("command")
@@ -99,6 +108,8 @@ class EvidenceCompletion:
         self._checks[call_id] = passed
         # A different passing suite cannot clear a failed counterexample.
         if passed:
+            if self._trace is not None:
+                self._trace.checked(call_id, output)
             self._failed.pop(command, None)
         else:
             self._failed[command] = call_id
@@ -116,17 +127,36 @@ class EvidenceCompletion:
                 "format", "Provide an answer followed by one evidence line."
             )
         try:
-            report = _Report.model_validate_json(line[len(_TAG) : -len(_END)])
+            schema = _TracedReport if self._trace is not None else _Report
+            report = schema.model_validate_json(line[len(_TAG) : -len(_END)])
         except ValidationError:
-            return self._problem("format", "Invalid evidence JSON or fields.")
+            detail = "Invalid evidence JSON or fields."
+            if self._trace is not None:
+                detail += (
+                    " Include requirements rows for "
+                    + ", ".join(self._trace.sources)
+                    + "."
+                )
+            return self._problem("format", detail)
         return self._validate_report(report, body)
 
     def _validate_report(self, report: _Report, body: str) -> Decision:
         for check in report.checks:
             if check not in self._checks:
                 return self._problem("unknown", f"Unknown or stale check: {check}.")
+        if self._trace is not None and isinstance(report, _TracedReport):
+            issues = self._trace.validate(
+                report.requirements, report.status, report.checks
+            )
+            if issues:
+                return self._problem("requirements", " ".join(issues))
+            for row in report.requirements:
+                report.open.extend(f"{row.id}: {item}" for item in row.pending)
         if report.status == "partial":
             return self._partial(report, body)
+        return self._verified(report, body)
+
+    def _verified(self, report: _Report, body: str) -> Decision:
         if report.open:
             return self._problem(
                 "contradiction", "Unresolved: " + ", ".join(report.open)
@@ -159,6 +189,8 @@ class EvidenceCompletion:
                 "exhausted",
             )
         self._retry_reason = detail
+        if self._trace is not None:
+            self._trace.invalidate()
         # A correction must produce new evidence, not just drop an open issue.
         self._checks.clear()
         return Decision(

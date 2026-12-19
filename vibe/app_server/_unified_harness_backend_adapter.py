@@ -507,6 +507,7 @@ from vibe.app_server._repository_root import (
     guess_gone_checkouts,
     locate_checkout,
 )
+from vibe.app_server._requirement_trace import REQUIREMENTS_BINDING_ID
 from vibe.app_server._review import ReviewRequestHandler
 from vibe.app_server._root_session import rebind_history_with_checkpoint
 from vibe.app_server._runtime_host import LocalRuntimeHost, stored_runtime_type
@@ -2383,6 +2384,7 @@ _COLD_LOAD_RECHECK_S = 0.1
 # The hook bindings Vibe adds itself; any other ``pre_agent`` one is the user's.
 _BUILTIN_HOOK_BINDINGS: Final = frozenset({
     AGENTS_MD_HOOK_BINDING_ID,
+    REQUIREMENTS_BINDING_ID,
     SESSION_START_CONTEXT_BINDING_ID,
 })
 # A turn can end, or a queued one start, between joining and starting one.
