@@ -184,6 +184,15 @@ rejected answer, rerun checks before citing them again. Matching output shows
 that the check ran. Whether the check proves the requested behavior still
 depends on test quality. The mapping is scoped to the current local turn.
 
+Set `VIBE_ADVERSARIAL_REVIEW=1` on the local app server to enable both checks
+above plus one independent review of a verified implementation. This sends a
+bounded copy of the request, file changes and check results to the active model,
+without the draft answer, conversation history or tools. It adds up to one
+review call per turn (45 seconds, at most 2,048 output tokens). A concrete risk
+requires fresh evidence or a partial answer within the existing correction
+budget. If the reviewer cannot answer, Vibe reports incomplete review. Usage,
+elapsed time and estimated cost when pricing is available are logged at INFO.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only

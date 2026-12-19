@@ -23,6 +23,11 @@ class RequirementTrace:
         self.sources = dict(sources)
         self.files: set[str] = set()
         self._outputs: dict[str, set[int]] = {}
+        self._prior_lines: set[int] = set()
+
+    def require_counterexample(self, risk: str) -> None:
+        self.sources["review"] = risk
+        self._prior_lines = set().union(*self._outputs.values())
 
     def edited(self, path: object) -> None:
         if isinstance(path, str) and path:
@@ -76,6 +81,10 @@ class RequirementTrace:
                 for check in row.checks
             ):
                 issues.append(f"{row.id}: quote a line from a current passing check.")
+            elif row.id == "review" and hash(row.evidence) in self._prior_lines:
+                issues.append(
+                    "The review needs a new result specific to the counterexample."
+                )
             elif row.evidence in quotes:
                 issues.append(f"{row.id}: supply a distinct result for this criterion.")
             quotes.add(row.evidence)

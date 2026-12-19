@@ -2323,7 +2323,10 @@ class HarnessProcess:
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
         evidence_hooks = None
-        trace_requirements = os.getenv("VIBE_REQUIREMENT_TRACEABILITY") == "1"
+        adversarial_review = os.getenv("VIBE_ADVERSARIAL_REVIEW") == "1"
+        trace_requirements = (
+            adversarial_review or os.getenv("VIBE_REQUIREMENT_TRACEABILITY") == "1"
+        )
         if runtime_type == "local" and (
             trace_requirements or os.getenv("VIBE_EVIDENCE_COMPLETION") == "1"
         ):
@@ -3723,7 +3726,9 @@ class HarnessProcess:
             client_hook_fail_open_count = 0
         if evidence_hooks is not None:
             hooks = evidence_hooks.with_evidence_hooks(
-                hooks, trace_requirements=trace_requirements
+                hooks,
+                trace_requirements=trace_requirements,
+                adversarial_review=adversarial_review,
             )
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None

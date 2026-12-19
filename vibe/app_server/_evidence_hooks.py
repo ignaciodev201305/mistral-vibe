@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 from mistralai.vibe.harness._tool_result_text import structured_content_text
 
@@ -16,6 +17,9 @@ from vibe.app_server._hook_runner import (
 )
 from vibe.app_server._requirement_trace import REQUIREMENTS_BINDING_ID
 from vibe.observability.logging import logger
+
+if TYPE_CHECKING:
+    from vibe.app_server._review_packet import ReviewPacket
 
 _TOOL = "builtin:evidence_tool"
 _FINAL = "builtin:evidence_final"
@@ -45,13 +49,16 @@ A suite total cannot establish specific behavior. The criteria below quote the r
 class _SessionEvidence:
     """A local session runs one main turn at a time. Never reuse a cancelled turn."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, adversarial_review: bool) -> None:
+        self._adversarial_review = adversarial_review
+        self._packet: ReviewPacket | None = None
         self._key: tuple[str, str | None] | None = None
         self._policy = EvidenceCompletion()
 
     def _turn(self, context: HookContext) -> EvidenceCompletion:
         key = (context.session_id, context.turn_id)
         if self._key != key:
+            self._packet = None
             self._key = key
             self._policy = EvidenceCompletion()
         return self._policy
@@ -74,9 +81,13 @@ class _SessionEvidence:
                 and not (block.meta or {}).get(HOOK_CONTEXT_META_KEY)
             )
             sources = extract_requirements(prompt)
+            self._key = (context.session_id, context.turn_id)
+            self._policy = EvidenceCompletion(requirements=sources)
+            if self._adversarial_review:
+                from vibe.app_server._review_packet import ReviewPacket
+
+                self._packet = ReviewPacket(prompt)
             if sources:
-                self._key = (context.session_id, context.turn_id)
-                self._policy = EvidenceCompletion(requirements=sources)
                 criteria = "\n".join(f"{key}: {text}" for key, text in sources.items())
                 content.append(
                     hp.RustTextContentBlock.model_validate({
@@ -125,9 +136,14 @@ class _SessionEvidence:
             else:
                 failed = True
 
-        if not self._turn(context).record(
+        passed = self._turn(context).record(
             call_id, name, call.arguments, output, failed
-        ):
+        )
+        if self._packet is not None and not failed:
+            self._packet.record(
+                call_id, name, call.arguments, data, result.meta, passed
+            )
+        if not passed:
             return result
 
         # Adding content disables the Runtime's structured-only rendering.
@@ -152,7 +168,23 @@ class _SessionEvidence:
             for block in candidate.message.content
             if isinstance(block, hp.RustTextContentBlock)
         )
-        decision = self._turn(context).evaluate(text)
+        policy = self._turn(context)
+        decision = policy.evaluate(text)
+        if self._packet is not None and decision.reason == "verified":
+            from vibe.app_server._adversarial_review import Challenge, review_packet
+            from vibe.app_server._evidence_completion import Decision
+
+            packet, self._packet = self._packet, None
+            verdict = await review_packet(packet.render(), context)
+            if isinstance(verdict, Challenge):
+                decision = policy.challenge(verdict.risk, verdict.steps)
+            elif verdict is None:
+                decision = Decision(
+                    "replace",
+                    "Partial result. Independent review unavailable.\n\n"
+                    + decision.text,
+                    "unavailable",
+                )
         if decision.action == "accept":
             return _accept()
         logger.info(
@@ -186,9 +218,12 @@ def _accept() -> hp.RustPostAgentTurnHookResult:
 
 
 def with_evidence_hooks(
-    hooks: CompiledHooks, *, trace_requirements: bool = False
+    hooks: CompiledHooks,
+    *,
+    trace_requirements: bool = False,
+    adversarial_review: bool = False,
 ) -> CompiledHooks:
-    session = _SessionEvidence()
+    session = _SessionEvidence(adversarial_review=adversarial_review)
     order = max((b.order for b in hooks.bindings), default=-1) + 1
     selector = hp.RustAlwaysHookSelector()
     if trace_requirements:
