@@ -1,0 +1,160 @@
+"""Opt-in local session hooks for implementation turns."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from mistralai.vibe.harness._tool_result_text import structured_content_text
+
+import mistralai_vibe_local_harness.protocol as hp
+from mistralai_vibe_local_harness.vibe import CompiledHooks, HookContext
+from vibe.app_server._evidence_completion import EvidenceCompletion
+from vibe.app_server._hook_runner import INJECTED_META_KEY
+from vibe.observability.logging import logger
+
+_TOOL = "builtin:evidence_tool"
+_FINAL = "builtin:evidence_final"
+
+INSTRUCTIONS = """After implementing changes, distinguish what you implemented from what you verified.
+Use the built-in file tools for edits. If permitted, run relevant checks as standalone
+bash commands after your last edit. Fix known failures before closing when possible.
+Include known counterexamples and missing checks in open, even if the test suite passed.
+End your implementation answer with one private JSON line, using only evidence IDs
+shown by this turn's bash checks. Example:
+<vibe-evidence>{"status":"verified","checks":["ID"],"open":[]}</vibe-evidence>
+If blocked, unable to verify, or any issue remains, explain it in your answer and use:
+<vibe-evidence>{"status":"partial","checks":[],"open":["unresolved issue"]}</vibe-evidence>
+For questions after editing, use partial and name the missing input. Omit the line for ordinary conversation."""
+
+
+class _SessionEvidence:
+    """A local session runs one main turn at a time. Never reuse a cancelled turn."""
+
+    def __init__(self) -> None:
+        self._key: tuple[str, str | None] | None = None
+        self._policy = EvidenceCompletion()
+
+    def _turn(self, context: HookContext) -> EvidenceCompletion:
+        key = (context.session_id, context.turn_id)
+        if self._key != key:
+            self._key = key
+            self._policy = EvidenceCompletion()
+        return self._policy
+
+    async def record(
+        self, event: hp.RustPostToolCallHookInput, context: HookContext
+    ) -> hp.RustPostToolCallHookResult:
+        result = event.tool_result
+        call = event.tool_call.call
+        if context.parent_session_id is None and isinstance(
+            call, hp.RustRuntimeBuiltinToolCall
+        ):
+            result = self._record_builtin(
+                context, event.tool_call.call_id, call, result
+            )
+        return hp.RustPostToolCallHookResult(
+            output=hp.RustPostToolCallOutput(tool_result=result)
+        )
+
+    def _record_builtin(
+        self,
+        context: HookContext,
+        call_id: str,
+        call: hp.RustRuntimeBuiltinToolCall,
+        result: hp.RustToolResult,
+    ) -> hp.RustToolResult:
+        name = call.name.removeprefix("file_system.")
+        data = result.structured_content
+        failed = isinstance(result, hp.RustToolFailureResult)
+        output = ""
+        if name == "bash":
+            # Bash reports nonzero exits as successful tool executions.
+            if isinstance(data, dict):
+                failed |= data.get("returncode") != 0 or bool(data.get("timed_out"))
+                output = str(data.get("stdout", ""))
+            else:
+                failed = True
+
+        if not self._turn(context).record(
+            call_id, name, call.arguments, output, failed
+        ):
+            return result
+
+        # Adding content disables the Runtime's structured-only rendering.
+        blocks = list(result.content)
+        if not blocks:
+            blocks.append(hp.RustTextContentBlock(text=structured_content_text(data)))
+        blocks.append(hp.RustTextContentBlock(text=f"\nEvidence ID: {call_id}"))
+        return result.model_copy(update={"content": blocks})
+
+    async def review(
+        self, event: hp.RustCompletionHookInput, context: HookContext
+    ) -> hp.RustPostAgentTurnHookResult:
+        candidate = event.candidate
+        if (
+            candidate.finish_reason != "stop"
+            or context.parent_session_id is not None
+            or (context.agent is not None and not context.agent.main)
+        ):
+            return _accept()
+        text = "".join(
+            block.text
+            for block in candidate.message.content
+            if isinstance(block, hp.RustTextContentBlock)
+        )
+        decision = self._turn(context).evaluate(text)
+        if decision.action == "accept":
+            return _accept()
+        logger.info(
+            "Evidence completion turn=%s action=%s reason=%s candidate_tokens=%s",
+            context.turn_id,
+            decision.action,
+            decision.reason,
+            candidate.usage.total_tokens if candidate.usage else None,
+        )
+        if decision.action == "retry":
+            feedback = hp.RustTextContentBlock.model_validate({
+                "text": decision.text,
+                "_meta": {INJECTED_META_KEY: True},
+            })
+            return hp.RustPostAgentTurnHookResult(
+                output=hp.RustCompletionHookRetry(feedback=[feedback])
+            )
+        return hp.RustPostAgentTurnHookResult(
+            output=hp.RustCompletionHookAccept(
+                acceptance=hp.RustReplaceAssistantContent(
+                    content=[hp.RustTextContentBlock(text=decision.text)]
+                )
+            )
+        )
+
+
+def _accept() -> hp.RustPostAgentTurnHookResult:
+    return hp.RustPostAgentTurnHookResult(
+        output=hp.RustCompletionHookAccept(acceptance=hp.RustAcceptCandidate())
+    )
+
+
+def with_evidence_hooks(hooks: CompiledHooks) -> CompiledHooks:
+    session = _SessionEvidence()
+    order = max((b.order for b in hooks.bindings), default=-1) + 1
+    selector = hp.RustAlwaysHookSelector()
+    # A plain post-agent handler tells Runtime to withhold provisional text
+    # until the candidate is accepted, including when the marker is stripped.
+    return replace(
+        hooks,
+        bindings=(
+            *hooks.bindings,
+            hp.RustHarnessHookBinding(
+                id=_TOOL, point="post_tool_call", order=order, selector=selector
+            ),
+            hp.RustHarnessHookBinding(
+                id=_FINAL, point="post_agent_turn", order=order + 1, selector=selector
+            ),
+        ),
+        handlers=replace(
+            hooks.handlers,
+            post_tool_call={**hooks.handlers.post_tool_call, _TOOL: session.record},
+            post_agent_turn={**hooks.handlers.post_agent_turn, _FINAL: session.review},
+        ),
+    )

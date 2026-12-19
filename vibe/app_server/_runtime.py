@@ -17,6 +17,7 @@ from enum import StrEnum, auto
 from functools import partial
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -2321,6 +2322,10 @@ class HarnessProcess:
         todo_plan: bool,
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
+        evidence_hooks = None
+        if runtime_type == "local" and os.getenv("VIBE_EVIDENCE_COMPLETION") == "1":
+            from vibe.app_server import _evidence_hooks as evidence_hooks
+
         from mistralai_vibe_local_harness.protocol import (
             DEFAULT_AGENT_OPERATIONS,
             RustAutomaticCompactionPolicy,
@@ -3294,6 +3299,11 @@ class HarnessProcess:
                 if capabilities.declared_tool_groups
                 else ()
             )
+            extra_instructions = active_profile.instructions
+            if evidence_hooks is not None:
+                extra_instructions = "\n\n".join(
+                    filter(None, (extra_instructions, evidence_hooks.INSTRUCTIONS))
+                )
             return UnifiedRuntimeDerivation(
                 app_server_tool_groups=app_server_tool_groups,
                 web_fetch_source=web_fetch_source,
@@ -3391,7 +3401,7 @@ class HarnessProcess:
                         surface=surface,
                         base=options.system_prompt or profile_prompt,
                         loadable_skills=loadable_skill_names,
-                        extra=active_profile.instructions,
+                        extra=extra_instructions,
                         sandbox_workspace=sandbox_workspace,
                         sandbox_roots=sandbox_roots,
                         project_instructions=self._project_instructions,
@@ -3708,6 +3718,8 @@ class HarnessProcess:
             client_hook_type_counts = {}
             client_hook_strict_count = 0
             client_hook_fail_open_count = 0
+        if evidence_hooks is not None:
+            hooks = evidence_hooks.with_evidence_hooks(hooks)
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None
         if capabilities.plugins and config.session_logging.enabled:

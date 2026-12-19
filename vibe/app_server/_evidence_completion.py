@@ -1,0 +1,170 @@
+"""Turn-local validation of declared verification, without interpreting answer prose."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+_TAG = "<vibe-evidence>"
+_END = "</vibe-evidence>"
+# Only direct checks. Searching for a runner name anywhere would credit commands
+# like 'echo pytest', reading a test log, or a failed command masked by '|| true'.
+_RUNNER = re.compile(
+    r"^(?:uv run |poetry run )?(?:"
+    r"(?:python3? -m )?(?:pytest|unittest)|cargo (?:test|check|clippy)|"
+    r"go test|(?:npm|yarn|pnpm|bun) (?:run )?(?:test|lint|build|check)|"
+    r"make (?:test|check|lint)|ruff check|mypy|pyright|dotnet test|ctest|"
+    r"python3? (?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py)(?:\s|$)"
+)
+_FAILURE = re.compile(r"(?m)^\s*(?:FAILED|FAIL)\b|\b[1-9]\d* failed\b|--- FAIL:")
+
+
+def _negative(output: str) -> bool:
+    try:
+        data = json.loads(output)
+    except (ValueError, RecursionError):
+        return bool(_FAILURE.search(output))
+    if not isinstance(data, dict):
+        return False
+    return (
+        any(data.get(key) is False for key in ("ok", "success", "valid", "passed"))
+        or any(
+            str(data.get(key)).lower() in {"failed", "failure", "error"}
+            for key in ("status", "outcome")
+        )
+        or any(
+            data.get(key, 0) != 0
+            for key in ("exit_code", "returncode", "failed", "failures")
+        )
+    )
+
+
+class _Report(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, str_strip_whitespace=True, str_min_length=1
+    )
+    status: Literal["verified", "partial"]
+    checks: list[str]
+    open: list[str]
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: Literal["accept", "replace", "retry"]
+    text: str
+    reason: str
+
+
+class EvidenceCompletion:
+    def __init__(self) -> None:
+        self._edited = False
+        self._checks: dict[str, bool] = {}
+        self._failed: dict[str, str] = {}
+        self._retry_reason: str | None = None
+
+    def record(
+        self,
+        call_id: str,
+        name: str,
+        arguments: Mapping[str, object],
+        output: str,
+        failed: bool,
+    ) -> bool:
+        if name in {"write_file", "edit", "search_replace"} and not failed:
+            self._edited = True
+            self._checks.clear()
+        command = arguments.get("command")
+        if name != "bash" or not isinstance(command, str):
+            return False
+        command = command.strip()
+        if (
+            not _RUNNER.match(command)
+            or any(c in command for c in ";&|\n`$")
+            or {
+                "--version",
+                "-V",
+                "--help",
+                "-h",
+                "--collect-only",
+                "--dry-run",
+            }.intersection(command.split())
+        ):
+            return False
+        passed = not failed and not _negative(output)
+        self._checks[call_id] = passed
+        # A different passing suite cannot clear a failed counterexample.
+        if passed:
+            self._failed.pop(command, None)
+        else:
+            self._failed[command] = call_id
+        return passed
+
+    def evaluate(self, text: str) -> Decision:
+        body, _, line = text.rstrip().rpartition("\n")
+        line = line.strip()
+        if not line.startswith(_TAG):
+            if not self._edited and self._retry_reason is None:
+                return Decision("accept", text, "no_edit")
+            return self._problem("missing", "Missing final evidence line.")
+        if not body.strip() or not line.endswith(_END) or _TAG in body:
+            return self._problem(
+                "format", "Provide an answer followed by one evidence line."
+            )
+        try:
+            report = _Report.model_validate_json(line[len(_TAG) : -len(_END)])
+        except ValidationError:
+            return self._problem("format", "Invalid evidence JSON or fields.")
+        return self._validate_report(report, body)
+
+    def _validate_report(self, report: _Report, body: str) -> Decision:
+        for check in report.checks:
+            if check not in self._checks:
+                return self._problem("unknown", f"Unknown or stale check: {check}.")
+        if report.status == "partial":
+            return self._partial(report, body)
+        if report.open:
+            return self._problem(
+                "contradiction", "Unresolved: " + ", ".join(report.open)
+            )
+        if self._failed:
+            return self._problem(
+                "failed", "Rerun failed checks: " + ", ".join(self._failed.values())
+            )
+        if not report.checks or not all(self._checks[check] for check in report.checks):
+            return self._problem(
+                "unverified", "Cite a passing check after the last edit."
+            )
+        return Decision("replace", body.rstrip(), "verified")
+
+    def _partial(self, report: _Report, body: str) -> Decision:
+        if not report.open:
+            return self._problem("missing_issue", "List the pending issues in open.")
+        missing = [item for item in report.open if item not in body]
+        if missing:
+            body += "\n\nUnresolved:\n- " + "\n- ".join(missing)
+        return Decision("replace", body.rstrip(), "partial")
+
+    def _problem(self, reason: str, detail: str) -> Decision:
+        if self._retry_reason is not None:
+            # Never publish the discarded claim of success as part of the fallback.
+            details = dict.fromkeys((self._retry_reason, detail))
+            return Decision(
+                "replace",
+                "Partial result. Verification incomplete. " + " ".join(details),
+                "exhausted",
+            )
+        self._retry_reason = detail
+        # A correction must produce new evidence, not just drop an open issue.
+        self._checks.clear()
+        return Decision(
+            "retry",
+            f"{detail} Correct the problem and rerun relevant checks if permitted. "
+            "Use a standalone bash test command and cite the new Evidence ID. "
+            "If unresolved, report partial with open issues. End with the required <vibe-evidence> line.",
+            reason,
+        )

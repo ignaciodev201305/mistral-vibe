@@ -163,6 +163,14 @@ Before you edit a Vibe config file, follow
 Custom prompt IDs are resolved from project-local `.vibe/prompts/` first, then
 from `~/.vibe/prompts/`, and finally from the built-in bundled prompts.
 
+### Experimental completion checks
+
+Set `VIBE_EVIDENCE_COMPLETION=1` on the local app-server process before starting
+a session to check implementation answers against tool results. This experiment
+is off by default. It can request one correction, then reports incomplete
+verification if the answer still lacks evidence. It buffers assistant drafts and
+shell output until the hooks finish. It applies to local main sessions only.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only
