@@ -46,21 +46,35 @@ list pending work in the row, and use [] for absent files or checks and "" for a
 A suite total cannot establish specific behavior. The criteria below quote the request."""
 
 
+_CROSS_COMPONENT_INSTRUCTIONS = """When edits span multiple subsystems or touch shared contracts, verify each affected
+subsystem with passing checks after the last edit (or run a broad suite covering them).
+If an affected subsystem cannot be verified, report partial and list it in open."""
+
+
+def _workspace_cwd(context: HookContext) -> str:
+    return str(context.config.workspace.cwd)
+
+
 class _SessionEvidence:
     """A local session runs one main turn at a time. Never reuse a cancelled turn."""
 
-    def __init__(self, *, adversarial_review: bool) -> None:
+    def __init__(
+        self, *, adversarial_review: bool, cross_component: bool = False
+    ) -> None:
         self._adversarial_review = adversarial_review
+        self._cross_component = cross_component
         self._packet: ReviewPacket | None = None
         self._key: tuple[str, str | None] | None = None
-        self._policy = EvidenceCompletion()
+        self._policy = EvidenceCompletion(cross_component=cross_component)
 
     def _turn(self, context: HookContext) -> EvidenceCompletion:
         key = (context.session_id, context.turn_id)
         if self._key != key:
             self._packet = None
             self._key = key
-            self._policy = EvidenceCompletion()
+            self._policy = EvidenceCompletion(
+                cross_component=self._cross_component, cwd=_workspace_cwd(context)
+            )
         return self._policy
 
     async def start(
@@ -81,17 +95,35 @@ class _SessionEvidence:
                 and not (block.meta or {}).get(HOOK_CONTEXT_META_KEY)
             )
             sources = extract_requirements(prompt)
+            cwd = _workspace_cwd(context)
             self._key = (context.session_id, context.turn_id)
-            self._policy = EvidenceCompletion(requirements=sources)
+            self._policy = EvidenceCompletion(
+                requirements=sources, cross_component=self._cross_component, cwd=cwd
+            )
             if self._adversarial_review:
                 from vibe.app_server._review_packet import ReviewPacket
 
-                self._packet = ReviewPacket(prompt)
+                self._packet = ReviewPacket(
+                    prompt, cross_component=self._cross_component, cwd=cwd
+                )
             if sources:
                 criteria = "\n".join(f"{key}: {text}" for key, text in sources.items())
+                note = f"{_TRACE_INSTRUCTIONS}\n{criteria}"
+                if self._cross_component:
+                    note = f"{note}\n{_CROSS_COMPONENT_INSTRUCTIONS}"
                 content.append(
                     hp.RustTextContentBlock.model_validate({
-                        "text": f"{_TRACE_INSTRUCTIONS}\n{criteria}",
+                        "text": note,
+                        "_meta": {
+                            HOOK_CONTEXT_META_KEY: True,
+                            OMIT_FROM_CUT_META_KEY: True,
+                        },
+                    })
+                )
+            elif self._cross_component:
+                content.append(
+                    hp.RustTextContentBlock.model_validate({
+                        "text": _CROSS_COMPONENT_INSTRUCTIONS,
                         "_meta": {
                             HOOK_CONTEXT_META_KEY: True,
                             OMIT_FROM_CUT_META_KEY: True,
@@ -222,8 +254,11 @@ def with_evidence_hooks(
     *,
     trace_requirements: bool = False,
     adversarial_review: bool = False,
+    cross_component: bool = False,
 ) -> CompiledHooks:
-    session = _SessionEvidence(adversarial_review=adversarial_review)
+    session = _SessionEvidence(
+        adversarial_review=adversarial_review, cross_component=cross_component
+    )
     order = max((b.order for b in hooks.bindings), default=-1) + 1
     selector = hp.RustAlwaysHookSelector()
     if trace_requirements:

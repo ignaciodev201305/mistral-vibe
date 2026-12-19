@@ -193,6 +193,15 @@ requires fresh evidence or a partial answer within the existing correction
 budget. If the reviewer cannot answer, Vibe reports incomplete review. Usage,
 elapsed time and estimated cost when pricing is available are logged at INFO.
 
+Set `VIBE_CROSS_COMPONENT_REASONING=1` on the local app server to enable all
+three checks above plus deterministic cross-component impact tracking. Vibe
+classifies touched paths into subsystem buckets, detects shared contract edits
+(routes, schemas, DB models and signature changes), includes a bounded boundary
+summary in the adversarial review packet, and requires multi-component edits to
+verify each affected subsystem within the existing correction budget.
+Single-component edits and read-only turns are unaffected. No extra LLM calls
+are added.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only

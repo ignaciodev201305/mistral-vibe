@@ -2323,7 +2323,10 @@ class HarnessProcess:
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
         evidence_hooks = None
-        adversarial_review = os.getenv("VIBE_ADVERSARIAL_REVIEW") == "1"
+        cross_component = os.getenv("VIBE_CROSS_COMPONENT_REASONING") == "1"
+        adversarial_review = (
+            cross_component or os.getenv("VIBE_ADVERSARIAL_REVIEW") == "1"
+        )
         trace_requirements = (
             adversarial_review or os.getenv("VIBE_REQUIREMENT_TRACEABILITY") == "1"
         )
@@ -3729,6 +3732,7 @@ class HarnessProcess:
                 hooks,
                 trace_requirements=trace_requirements,
                 adversarial_review=adversarial_review,
+                cross_component=cross_component,
             )
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None

@@ -5,12 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+from pathlib import Path
 import re
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from vibe.app_server._requirement_trace import RequirementResult, RequirementTrace
+
+if TYPE_CHECKING:
+    from vibe.app_server._cross_component import CrossComponentTracker
 
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
@@ -67,8 +71,19 @@ class Decision:
 
 
 class EvidenceCompletion:
-    def __init__(self, requirements: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        requirements: Mapping[str, str] | None = None,
+        *,
+        cross_component: bool = False,
+        cwd: str | Path | None = None,
+    ) -> None:
         self._trace = RequirementTrace(requirements) if requirements else None
+        self._cross_component: CrossComponentTracker | None = None
+        if cross_component:
+            from vibe.app_server._cross_component import CrossComponentTracker
+
+            self._cross_component = CrossComponentTracker(cwd=cwd)
         self._edited = False
         self._checks: dict[str, bool] = {}
         self._failed: dict[str, str] = {}
@@ -89,6 +104,10 @@ class EvidenceCompletion:
             self._checks.clear()
         command = arguments.get("command")
         if name != "bash" or not isinstance(command, str):
+            if self._cross_component is not None:
+                self._cross_component.record(
+                    call_id, name, arguments, failed=failed, passed_check=False
+                )
             return False
         command = command.strip()
         if (
@@ -106,6 +125,10 @@ class EvidenceCompletion:
             return False
         passed = not failed and not _negative(output)
         self._checks[call_id] = passed
+        if self._cross_component is not None:
+            self._cross_component.record(
+                call_id, name, arguments, failed=failed, passed_check=passed
+            )
         # A different passing suite cannot clear a failed counterexample.
         if passed:
             if self._trace is not None:
@@ -169,6 +192,15 @@ class EvidenceCompletion:
             return self._problem(
                 "unverified", "Cite a passing check after the last edit."
             )
+        if self._cross_component is not None:
+            unverified = self._cross_component.unverified_components(report.checks)
+            if unverified:
+                return self._problem(
+                    "cross_component",
+                    "Unverified affected components: "
+                    + ", ".join(unverified)
+                    + ". Run checks covering these subsystems or report partial.",
+                )
         return Decision("replace", body.rstrip(), "verified")
 
     def _partial(self, report: _Report, body: str) -> Decision:
@@ -204,6 +236,8 @@ class EvidenceCompletion:
         self._retry_reason = detail
         if self._trace is not None:
             self._trace.invalidate()
+        if self._cross_component is not None:
+            self._cross_component.invalidate()
         # A correction must produce new evidence, not just drop an open issue.
         self._checks.clear()
         return Decision(

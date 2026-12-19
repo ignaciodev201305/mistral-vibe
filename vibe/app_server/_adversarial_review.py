@@ -21,6 +21,8 @@ Look for one high-impact counterexample to a requested behavior. Consider stale
 state, races across writers, silent data loss, and successful exits with invalid results.
 Challenge only a concrete risk grounded in the changes. Give a minimal safe local
 reproduction and expected behavior. You cannot execute tests. Never claim reproduction.
+When cross_component is present, inspect subsystem boundaries, contract drift, and
+unverified affected components.
 Return only JSON: {"verdict":"clear"} if no concrete counterexample is supported,
 or {"verdict":"challenge","risk":"specific failure","steps":"reproduction and expected result"}."""
 

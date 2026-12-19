@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vibe.app_server._cross_component import CrossComponentTracker
 
 # Runtime meta annotation keys. They mirror `_unified_tool_projection`, whose
 # tests pin the names; a rename there must be mirrored here.
@@ -108,13 +113,24 @@ class ReviewPacket:
     kept. Assistant prose is never accepted, and nothing is read from disk.
     """
 
-    def __init__(self, prompt: str) -> None:
+    def __init__(
+        self,
+        prompt: str,
+        *,
+        cross_component: bool = False,
+        cwd: str | Path | None = None,
+    ) -> None:
         self._request, self._request_truncated = _head_tail(
             prompt if isinstance(prompt, str) else "", _MAX_REQUEST_CHARS
         )
         self._changes: list[dict[str, object]] = []
         self._checks: list[dict[str, object]] = []
         self._omitted: list[str] = []
+        self._cross_component: CrossComponentTracker | None = None
+        if cross_component:
+            from vibe.app_server._cross_component import CrossComponentTracker
+
+            self._cross_component = CrossComponentTracker(cwd=cwd)
         if self._request_truncated:
             self._omitted.append(
                 f"request truncated to {_MAX_REQUEST_CHARS} characters"
@@ -130,6 +146,10 @@ class ReviewPacket:
         passed_check: bool,
     ) -> None:
         tool = name.removeprefix("file_system.") if isinstance(name, str) else ""
+        if self._cross_component is not None:
+            self._cross_component.record(
+                call_id, tool, arguments, failed=False, passed_check=passed_check
+            )
         if tool in {"write_file", "edit", "search_replace"}:
             self._checks.clear()
             if len(self._changes) >= _MAX_CHANGES:
@@ -162,16 +182,16 @@ class ReviewPacket:
                 budget -= size
             return kept[::-1]
 
-        return json.dumps(
-            {
-                "request": self._request,
-                "request_truncated": self._request_truncated,
-                "changes": recent(self._changes, 32000),
-                "checks": recent(self._checks, 12000),
-                "omitted": omissions,
-            },
-            ensure_ascii=False,
-        )
+        payload: dict[str, object] = {
+            "request": self._request,
+            "request_truncated": self._request_truncated,
+            "changes": recent(self._changes, 32000),
+            "checks": recent(self._checks, 12000),
+            "omitted": omissions,
+        }
+        if self._cross_component is not None:
+            payload["cross_component"] = self._cross_component.summary()
+        return json.dumps(payload, ensure_ascii=False)
 
     def _omit(self, message: str) -> None:
         if message[:200] not in self._omitted and len(self._omitted) < _MAX_OMISSIONS:
