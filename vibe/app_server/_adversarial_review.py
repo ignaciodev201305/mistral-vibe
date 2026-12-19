@@ -23,6 +23,8 @@ Challenge only a concrete risk grounded in the changes. Give a minimal safe loca
 reproduction and expected behavior. You cannot execute tests. Never claim reproduction.
 When cross_component is present, inspect subsystem boundaries, contract drift, and
 unverified affected components.
+When invariants is present, check for violations of any listed invariant,
+unverified relevant invariants, or silent regressions of those guarantees.
 Return only JSON: {"verdict":"clear"} if no concrete counterexample is supported,
 or {"verdict":"challenge","risk":"specific failure","steps":"reproduction and expected result"}."""
 

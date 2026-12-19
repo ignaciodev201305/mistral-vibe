@@ -59,13 +59,20 @@ class _SessionEvidence:
     """A local session runs one main turn at a time. Never reuse a cancelled turn."""
 
     def __init__(
-        self, *, adversarial_review: bool, cross_component: bool = False
+        self,
+        *,
+        adversarial_review: bool,
+        cross_component: bool = False,
+        invariant_driven: bool = False,
     ) -> None:
         self._adversarial_review = adversarial_review
         self._cross_component = cross_component
+        self._invariant_driven = invariant_driven
         self._packet: ReviewPacket | None = None
         self._key: tuple[str, str | None] | None = None
-        self._policy = EvidenceCompletion(cross_component=cross_component)
+        self._policy = EvidenceCompletion(
+            cross_component=cross_component, invariant_driven=invariant_driven
+        )
 
     def _turn(self, context: HookContext) -> EvidenceCompletion:
         key = (context.session_id, context.turn_id)
@@ -73,7 +80,9 @@ class _SessionEvidence:
             self._packet = None
             self._key = key
             self._policy = EvidenceCompletion(
-                cross_component=self._cross_component, cwd=_workspace_cwd(context)
+                cross_component=self._cross_component,
+                invariant_driven=self._invariant_driven,
+                cwd=_workspace_cwd(context),
             )
         return self._policy
 
@@ -98,32 +107,40 @@ class _SessionEvidence:
             cwd = _workspace_cwd(context)
             self._key = (context.session_id, context.turn_id)
             self._policy = EvidenceCompletion(
-                requirements=sources, cross_component=self._cross_component, cwd=cwd
+                requirements=sources,
+                cross_component=self._cross_component,
+                invariant_driven=self._invariant_driven,
+                prompt=prompt,
+                cwd=cwd,
             )
             if self._adversarial_review:
                 from vibe.app_server._review_packet import ReviewPacket
 
                 self._packet = ReviewPacket(
-                    prompt, cross_component=self._cross_component, cwd=cwd
+                    prompt,
+                    cross_component=self._cross_component,
+                    invariant_driven=self._invariant_driven,
+                    cwd=cwd,
                 )
+            notes: list[str] = []
             if sources:
                 criteria = "\n".join(f"{key}: {text}" for key, text in sources.items())
-                note = f"{_TRACE_INSTRUCTIONS}\n{criteria}"
-                if self._cross_component:
-                    note = f"{note}\n{_CROSS_COMPONENT_INSTRUCTIONS}"
-                content.append(
-                    hp.RustTextContentBlock.model_validate({
-                        "text": note,
-                        "_meta": {
-                            HOOK_CONTEXT_META_KEY: True,
-                            OMIT_FROM_CUT_META_KEY: True,
-                        },
-                    })
+                notes.append(f"{_TRACE_INSTRUCTIONS}\n{criteria}")
+            if self._cross_component:
+                notes.append(_CROSS_COMPONENT_INSTRUCTIONS)
+            if self._invariant_driven:
+                from vibe.app_server._invariants import (
+                    extract_invariants,
+                    format_invariants_instructions,
                 )
-            elif self._cross_component:
+
+                invariants = extract_invariants(prompt)
+                if invariants:
+                    notes.append(format_invariants_instructions(invariants))
+            if notes:
                 content.append(
                     hp.RustTextContentBlock.model_validate({
-                        "text": _CROSS_COMPONENT_INSTRUCTIONS,
+                        "text": "\n".join(notes),
                         "_meta": {
                             HOOK_CONTEXT_META_KEY: True,
                             OMIT_FROM_CUT_META_KEY: True,
@@ -255,13 +272,16 @@ def with_evidence_hooks(
     trace_requirements: bool = False,
     adversarial_review: bool = False,
     cross_component: bool = False,
+    invariant_driven: bool = False,
 ) -> CompiledHooks:
     session = _SessionEvidence(
-        adversarial_review=adversarial_review, cross_component=cross_component
+        adversarial_review=adversarial_review,
+        cross_component=cross_component,
+        invariant_driven=invariant_driven,
     )
     order = max((b.order for b in hooks.bindings), default=-1) + 1
     selector = hp.RustAlwaysHookSelector()
-    if trace_requirements:
+    if trace_requirements or invariant_driven:
         binding = hp.RustHarnessHookBinding(
             id=REQUIREMENTS_BINDING_ID,
             point="pre_agent_turn",

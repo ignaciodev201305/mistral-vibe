@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vibe.app_server._cross_component import CrossComponentTracker
+    from vibe.app_server._invariants import InvariantTracker
 
 # Runtime meta annotation keys. They mirror `_unified_tool_projection`, whose
 # tests pin the names; a rename there must be mirrored here.
@@ -118,10 +119,12 @@ class ReviewPacket:
         prompt: str,
         *,
         cross_component: bool = False,
+        invariant_driven: bool = False,
         cwd: str | Path | None = None,
     ) -> None:
+        raw_prompt = prompt if isinstance(prompt, str) else ""
         self._request, self._request_truncated = _head_tail(
-            prompt if isinstance(prompt, str) else "", _MAX_REQUEST_CHARS
+            raw_prompt, _MAX_REQUEST_CHARS
         )
         self._changes: list[dict[str, object]] = []
         self._checks: list[dict[str, object]] = []
@@ -131,6 +134,11 @@ class ReviewPacket:
             from vibe.app_server._cross_component import CrossComponentTracker
 
             self._cross_component = CrossComponentTracker(cwd=cwd)
+        self._invariants: InvariantTracker | None = None
+        if invariant_driven:
+            from vibe.app_server._invariants import InvariantTracker
+
+            self._invariants = InvariantTracker(raw_prompt, cwd=cwd)
         if self._request_truncated:
             self._omitted.append(
                 f"request truncated to {_MAX_REQUEST_CHARS} characters"
@@ -149,6 +157,15 @@ class ReviewPacket:
         if self._cross_component is not None:
             self._cross_component.record(
                 call_id, tool, arguments, failed=False, passed_check=passed_check
+            )
+        if self._invariants is not None:
+            self._invariants.record(
+                call_id,
+                tool,
+                arguments,
+                _check_output(data) if tool == "bash" else "",
+                failed=False,
+                passed_check=passed_check,
             )
         if tool in {"write_file", "edit", "search_replace"}:
             self._checks.clear()
@@ -191,6 +208,8 @@ class ReviewPacket:
         }
         if self._cross_component is not None:
             payload["cross_component"] = self._cross_component.summary()
+        if self._invariants is not None:
+            payload["invariants"] = self._invariants.summary()
         return json.dumps(payload, ensure_ascii=False)
 
     def _omit(self, message: str) -> None:

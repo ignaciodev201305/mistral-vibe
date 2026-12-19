@@ -15,6 +15,7 @@ from vibe.app_server._requirement_trace import RequirementResult, RequirementTra
 
 if TYPE_CHECKING:
     from vibe.app_server._cross_component import CrossComponentTracker
+    from vibe.app_server._invariants import InvariantTracker
 
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
@@ -76,6 +77,8 @@ class EvidenceCompletion:
         requirements: Mapping[str, str] | None = None,
         *,
         cross_component: bool = False,
+        invariant_driven: bool = False,
+        prompt: str | None = None,
         cwd: str | Path | None = None,
     ) -> None:
         self._trace = RequirementTrace(requirements) if requirements else None
@@ -84,6 +87,13 @@ class EvidenceCompletion:
             from vibe.app_server._cross_component import CrossComponentTracker
 
             self._cross_component = CrossComponentTracker(cwd=cwd)
+        self._invariants: InvariantTracker | None = None
+        if invariant_driven and prompt:
+            from vibe.app_server._invariants import InvariantTracker
+
+            tracker = InvariantTracker(prompt, cwd=cwd)
+            if tracker.has_invariants:
+                self._invariants = tracker
         self._edited = False
         self._checks: dict[str, bool] = {}
         self._failed: dict[str, str] = {}
@@ -108,6 +118,10 @@ class EvidenceCompletion:
                 self._cross_component.record(
                     call_id, name, arguments, failed=failed, passed_check=False
                 )
+            if self._invariants is not None:
+                self._invariants.record(
+                    call_id, name, arguments, output, failed=failed, passed_check=False
+                )
             return False
         command = command.strip()
         if (
@@ -124,6 +138,10 @@ class EvidenceCompletion:
         ):
             return False
         passed = not failed and not _negative(output)
+        if self._invariants is not None:
+            self._invariants.record(
+                call_id, name, arguments, output, failed=failed, passed_check=passed
+            )
         self._checks[call_id] = passed
         if self._cross_component is not None:
             self._cross_component.record(
@@ -192,8 +210,24 @@ class EvidenceCompletion:
             return self._problem(
                 "unverified", "Cite a passing check after the last edit."
             )
+        if problem := self._coverage_problem(report.checks, body):
+            return problem
+        return Decision("replace", body.rstrip(), "verified")
+
+    def _coverage_problem(self, checks: list[str], body: str) -> Decision | None:
+        if self._invariants is not None:
+            violated = self._invariants.violated_ids()
+            draft_hits = self._invariants.check_draft(body)
+            all_violated = list(dict.fromkeys((*violated, *draft_hits)))
+            if all_violated:
+                return self._problem(
+                    "invariant",
+                    "Invariant violation or contradiction: "
+                    + ", ".join(all_violated)
+                    + ". Fix the issue and rerun targeted checks or report partial.",
+                )
         if self._cross_component is not None:
-            unverified = self._cross_component.unverified_components(report.checks)
+            unverified = self._cross_component.unverified_components(checks)
             if unverified:
                 return self._problem(
                     "cross_component",
@@ -201,7 +235,16 @@ class EvidenceCompletion:
                     + ", ".join(unverified)
                     + ". Run checks covering these subsystems or report partial.",
                 )
-        return Decision("replace", body.rstrip(), "verified")
+        if self._invariants is not None:
+            unverified_invariants = self._invariants.unverified_ids(checks)
+            if unverified_invariants:
+                return self._problem(
+                    "invariant",
+                    "Unverified relevant invariants: "
+                    + ", ".join(unverified_invariants)
+                    + ". Run checks covering these invariants or report partial.",
+                )
+        return None
 
     def _partial(self, report: _Report, body: str) -> Decision:
         if not report.open:
@@ -238,6 +281,8 @@ class EvidenceCompletion:
             self._trace.invalidate()
         if self._cross_component is not None:
             self._cross_component.invalidate()
+        if self._invariants is not None:
+            self._invariants.invalidate()
         # A correction must produce new evidence, not just drop an open issue.
         self._checks.clear()
         return Decision(

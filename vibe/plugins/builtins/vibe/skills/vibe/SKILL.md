@@ -202,6 +202,17 @@ verify each affected subsystem within the existing correction budget.
 Single-component edits and read-only turns are unaffected. No extra LLM calls
 are added.
 
+Set `VIBE_INVARIANT_DRIVEN=1` on the local app server to enable all four checks
+above plus deterministic invariant extraction and verification tracking. For
+implementation turns, Vibe extracts bounded architectural and behavioral
+invariants (`I1`, `I2`, ...) from explicit invariant/guarantee sections or
+English/Spanish constraint cues in the prompt, injects them into turn
+instructions, flags tool-output violations or draft contradictions, requires
+relevant invariants to be covered by passing test checks within the existing
+correction budget, and includes a compact `invariants` summary in the
+adversarial review packet. Prompts without explicit invariants and read-only
+turns are unaffected. No extra LLM calls are added.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only
