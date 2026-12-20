@@ -154,3 +154,10 @@ def test_ids_are_sequential_and_extraction_is_deterministic() -> None:
     first = extract_requirements(prompt)
     assert list(first) == ["R1", "R2", "R3"]
     assert extract_requirements(prompt) == first
+
+
+def test_fallback_caps_long_specs_without_acceptance_heading() -> None:
+    prompt = "\n".join(f"- Item {i}." for i in range(1, 20))
+    extracted = extract_requirements(prompt)
+    assert len(extracted) == 8
+    assert list(extracted) == [f"R{i}" for i in range(1, 9)]

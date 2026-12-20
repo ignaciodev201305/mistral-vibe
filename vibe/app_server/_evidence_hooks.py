@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,24 @@ if TYPE_CHECKING:
 
 _TOOL = "builtin:evidence_tool"
 _FINAL = "builtin:evidence_final"
+_TRACKED_CLIENT_TOOLS = frozenset({
+    "bash",
+    "write_file",
+    "edit",
+    "search_replace",
+    "read_file",
+})
+
+
+def _tracked_tool_call(call: object) -> tuple[str, Mapping[str, object]] | None:
+    if isinstance(call, hp.RustRuntimeBuiltinToolCall):
+        return call.name.removeprefix("file_system."), call.arguments
+    if isinstance(call, hp.RustProvidedToolCall):
+        short = call.tool_name.removeprefix("file_system.")
+        if short in _TRACKED_CLIENT_TOOLS:
+            return short, call.arguments
+    return None
+
 
 INSTRUCTIONS = """After implementing changes, distinguish what you implemented from what you verified.
 Use the built-in file tools for edits. If permitted, run relevant checks as standalone
@@ -263,15 +282,16 @@ class _SessionEvidence:
     ) -> hp.RustPostToolCallHookResult:
         result = event.tool_result
         call = event.tool_call.call
-        if context.parent_session_id is None and isinstance(
-            call, hp.RustRuntimeBuiltinToolCall
-        ):
-            result = self._record_builtin(
-                context, event.tool_call.call_id, call, result
+        tracked = (
+            _tracked_tool_call(call) if context.parent_session_id is None else None
+        )
+        if tracked is not None:
+            name, arguments = tracked
+            result = self._record_tool(
+                context, event.tool_call.call_id, name, arguments, result
             )
             if (
-                call.name.removeprefix("file_system.")
-                in {"write_file", "edit", "search_replace"}
+                name in {"write_file", "edit", "search_replace"}
                 and isinstance(result, hp.RustToolSuccessResult)
             ) or self._policy.check_record(event.tool_call.call_id) is not None:
                 await self._checkpoint(context)
@@ -287,14 +307,14 @@ class _SessionEvidence:
             output=hp.RustPostToolCallOutput(tool_result=result)
         )
 
-    def _record_builtin(
+    def _record_tool(
         self,
         context: HookContext,
         call_id: str,
-        call: hp.RustRuntimeBuiltinToolCall,
+        name: str,
+        arguments: Mapping[str, object],
         result: hp.RustToolResult,
     ) -> hp.RustToolResult:
-        name = call.name.removeprefix("file_system.")
         data = result.structured_content
         failed = isinstance(result, hp.RustToolFailureResult)
         output = ""
@@ -303,15 +323,19 @@ class _SessionEvidence:
             if isinstance(data, dict):
                 failed |= data.get("returncode") != 0 or bool(data.get("timed_out"))
                 output = str(data.get("stdout", ""))
+            elif result.content:
+                output = "\n".join(
+                    block.text
+                    for block in result.content
+                    if isinstance(block, hp.RustTextContentBlock)
+                )
             else:
                 failed = True
 
         policy = self._turn(context)
-        passed = policy.record(call_id, name, call.arguments, output, failed)
+        passed = policy.record(call_id, name, arguments, output, failed)
         if self._packet is not None and not failed:
-            self._packet.record(
-                call_id, name, call.arguments, data, result.meta, passed
-            )
+            self._packet.record(call_id, name, arguments, data, result.meta, passed)
 
         note: str | None = None
         if name == "bash" and (rec := policy.check_record(call_id)) is not None:

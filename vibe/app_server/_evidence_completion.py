@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -20,16 +21,131 @@ if TYPE_CHECKING:
 
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
-# Only direct checks. Searching for a runner name anywhere would credit commands
-# like 'echo pytest', reading a test log, or a failed command masked by '|| true'.
-_RUNNER = re.compile(
-    r"^(?:uv run |poetry run )?(?:"
-    r"(?:python3? -m )?(?:pytest|unittest)|cargo (?:test|check|clippy)|"
-    r"go test|(?:npm|yarn|pnpm|bun) (?:run )?(?:test|lint|build|check)|"
-    r"make (?:test|check|lint)|ruff check|mypy|pyright|dotnet test|ctest|"
-    r"python3? (?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py)(?:\s|$)"
+_HARD_SHELL_META = frozenset(";\n\r`$|")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_TEST_SCRIPT_RE = re.compile(
+    r"^(?:test|lint|build|check|typecheck|vitest|jest)(?:[:_-].*)?$"
 )
+_PY_SCRIPT_RE = re.compile(r"^(?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py$")
+_REJECTED_CHECK_FLAGS = frozenset({
+    "--version",
+    "-V",
+    "--help",
+    "-h",
+    "--collect-only",
+    "--co",
+    "--dry-run",
+    "--list",
+    "--list-tests",
+    "--no-run",
+})
 _FAILURE = re.compile(r"(?m)^\s*(?:FAILED|FAIL)\b|\b[1-9]\d* failed\b|--- FAIL:")
+
+
+def _is_safe_setup_segment(segment: str) -> bool:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return False
+    match tokens:
+        case ["cd", target] if target and not target.startswith("-"):
+            return True
+        case ["export", *assignments] if assignments:
+            return all(_ENV_ASSIGN_RE.match(item) for item in assignments)
+        case _:
+            return False
+
+
+def normalize_check_tokens(command: str) -> list[str] | None:
+    """Return normalized executable tokens for a direct or cd-prefixed check command.
+
+    Rejects shell pipelines, failure masking (`|| true`), subshells, and command lists.
+    Allows leading `cd <dir> &&` / `export K=V &&` setup segments, inline `K=V` env
+    assignments, wrapper prefixes (`uv run`, `npx`, `pnpm exec`, etc.), and path-qualified
+    executables (`.venv/bin/python`, `./node_modules/.bin/vitest`).
+    """
+    stripped = command.strip()
+    if not stripped or any(ch in stripped for ch in _HARD_SHELL_META):
+        return None
+    segments = [part.strip() for part in stripped.split("&&")]
+    if any(not part or "&" in part for part in segments) or not all(
+        _is_safe_setup_segment(part) for part in segments[:-1]
+    ):
+        return None
+    try:
+        tokens = shlex.split(segments[-1])
+    except ValueError:
+        return None
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens = tokens[1:]
+    if not tokens or _REJECTED_CHECK_FLAGS.intersection(tokens):
+        return None
+    tokens = _unwrap_runner_prefix(tokens)
+    if not tokens:
+        return None
+    head = Path(tokens[0]).name
+    return [head, *tokens[1:]] if head != tokens[0] else tokens
+
+
+def _unwrap_runner_prefix(tokens: list[str]) -> list[str]:
+    while tokens:
+        head = Path(tokens[0]).name
+        rest = tokens[1:]
+        if head in {"uv", "poetry"} and rest and rest[0] == "run":
+            tokens = rest[2:] if len(rest) > 1 and rest[1] == "--" else rest[1:]
+            continue
+        if head in {"npx", "pnpx", "bunx"}:
+            tokens = rest[1:] if rest and rest[0] == "--" else rest
+            continue
+        if head in {"npm", "pnpm", "yarn"} and rest and rest[0] == "exec":
+            tokens = rest[2:] if len(rest) > 1 and rest[1] == "--" else rest[1:]
+            continue
+        break
+    return tokens
+
+
+_DIRECT_RUNNERS = frozenset({
+    "pytest",
+    "unittest",
+    "vitest",
+    "jest",
+    "mocha",
+    "mypy",
+    "pyright",
+    "ctest",
+})
+_JS_PKG_MANAGERS = frozenset({"npm", "yarn", "pnpm", "bun"})
+
+
+def _is_check_command(command: str) -> bool:
+    tokens = normalize_check_tokens(command)
+    if not tokens:
+        return False
+    match tokens:
+        case [head, *_] if head in _DIRECT_RUNNERS:
+            matched = True
+        case ["python" | "python3", "-m", "pytest" | "unittest", *_]:
+            matched = True
+        case ["python" | "python3", script, *_] if _PY_SCRIPT_RE.match(script):
+            matched = True
+        case (
+            ["ruff", "check", *_]
+            | ["cargo", "test" | "check" | "clippy", *_]
+            | ["go", "test", *_]
+            | ["dotnet", "test", *_]
+            | ["make", "test" | "check" | "lint", *_]
+            | ["playwright", "test", *_]
+        ):
+            matched = True
+        case ["node", *args] if "--test" in args:
+            matched = True
+        case [pm, "run", script, *_] | [pm, script, *_] if (
+            pm in _JS_PKG_MANAGERS and _TEST_SCRIPT_RE.match(script)
+        ):
+            matched = True
+        case _:
+            matched = False
+    return matched
 
 
 def _negative(output: str) -> bool:
@@ -271,18 +387,7 @@ class EvidenceCompletion:
             flow = is_flow_command(command)
             if flow and not failed:
                 failed = not verifies_flow(command, output)
-        if (
-            not (_RUNNER.match(command) or flow)
-            or any(c in command for c in ";&|\n`$")
-            or {
-                "--version",
-                "-V",
-                "--help",
-                "-h",
-                "--collect-only",
-                "--dry-run",
-            }.intersection(command.split())
-        ):
+        if not (_is_check_command(command) or flow):
             return False
         passed = not failed and not _negative(output)
         if self._invariants is not None:
@@ -498,20 +603,27 @@ class EvidenceCompletion:
         if self._retry_reason is not None:
             return Decision("replace", self._exhausted_summary(detail), "exhausted")
         self._retry_reason = detail
-        if self._trace is not None:
-            self._trace.invalidate()
-        if self._cross_component is not None:
-            self._cross_component.invalidate()
-        if self._invariants is not None:
-            self._invariants.invalidate()
-        # A correction must produce new evidence, not just drop an open issue.
-        self._invalidate_checks("retry")
+        if reason not in {"format", "missing"}:
+            if self._trace is not None:
+                self._trace.invalidate()
+            if self._cross_component is not None:
+                self._cross_component.invalidate()
+            if self._invariants is not None:
+                self._invariants.invalidate()
+            # A correction must produce new evidence, not just drop an open issue.
+            self._invalidate_checks("retry")
         summary = self.state_summary()
         state_note = f" {summary}" if summary else ""
-        return Decision(
-            "retry",
-            f"{detail}{state_note} Correct the problem and rerun relevant checks if permitted. "
-            "Use a standalone bash test command and cite the new Evidence ID. "
-            "If unresolved, report partial with open issues. End with the required <vibe-evidence> line.",
-            reason,
-        )
+        if reason in {"format", "missing"}:
+            guidance = (
+                "Fix the <vibe-evidence> JSON line using your current valid Evidence IDs "
+                "(no need to rerun passing checks). "
+                "If unresolved, report partial with open issues. End with the required <vibe-evidence> line."
+            )
+        else:
+            guidance = (
+                "Correct the problem and rerun relevant checks if permitted. "
+                "Use a standalone bash test command and cite the new Evidence ID. "
+                "If unresolved, report partial with open issues. End with the required <vibe-evidence> line."
+            )
+        return Decision("retry", f"{detail}{state_note} {guidance}", reason)

@@ -588,3 +588,87 @@ async def test_only_explicit_continuation_carries_prior_planning_into_new_edits(
             assert state.files == ["third.py"]
             assert state.decisions == state.pending == []
             assert state.requirements == [prompt]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx vitest run",
+        "vitest run src/foo.test.ts",
+        "./node_modules/.bin/vitest run",
+        "pnpm vitest run",
+        "cd client && npm test",
+        "cd client && npx vitest run src/foo.test.ts",
+        "CI=true npm test",
+        "npm run test:unit",
+        ".venv/bin/python -m pytest tests/test_a.py",
+        "node --test tests/app.test.mjs",
+    ],
+)
+def test_real_vitest_and_cd_prefixed_commands_are_recorded(command: str) -> None:
+    completion = EvidenceCompletion()
+    completion.record("edit-1", "write_file", {"path": "a.ts"}, "", False)
+    assert completion.record("chk-1", "bash", {"command": command}, "2 passed", False)
+    rec = completion.check_record("chk-1")
+    assert rec is not None and rec.passed
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd client && npx vitest run || true",
+        "npx vitest run; true",
+        "cd client && ls && npm test",
+        "echo vitest",
+        "npx vitest --version",
+    ],
+)
+def test_unsafe_or_masked_vitest_commands_remain_rejected(command: str) -> None:
+    completion = EvidenceCompletion()
+    completion.record("edit-1", "write_file", {"path": "a.ts"}, "", False)
+    assert not completion.record("chk-1", "bash", {"command": command}, "ok", False)
+    assert completion.check_record("chk-1") is None
+
+
+def test_format_retry_preserves_valid_evidence_ids() -> None:
+    completion = EvidenceCompletion()
+    completion.record("edit-1", "write_file", {"path": "a.ts"}, "", False)
+    completion.record("chk-1", "bash", {"command": "npx vitest run"}, "2 passed", False)
+    retry = completion.evaluate("Done without evidence envelope.")
+    assert retry.action == "retry"
+    assert retry.reason == "missing"
+    accepted = completion.evaluate(_answer("Done.", checks=["chk-1"]))
+    assert accepted.action == "replace"
+    assert accepted.reason == "verified"
+
+
+@pytest.mark.asyncio
+async def test_client_provided_bash_tool_emits_evidence_id(tmp_path: Path) -> None:
+    session = _SessionEvidence(trace_requirements=False, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="t1"
+    )
+    out = await session.record(
+        hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(
+                action_id="acp-chk-1",
+                call_id="acp-chk-1",
+                call=hp.RustProvidedToolCall(
+                    group_name="client",
+                    tool_name="bash",
+                    arguments={"command": "cd client && npx vitest run"},
+                ),
+            ),
+            tool_result=hp.RustToolSuccessResult(
+                content=[hp.RustTextContentBlock(text="Tests  2 passed (2)")]
+            ),
+        ),
+        context,
+    )
+    assert out.output is not None and out.output.tool_result is not None
+    rendered = "".join(
+        b.text
+        for b in out.output.tool_result.content
+        if isinstance(b, hp.RustTextContentBlock)
+    )
+    assert "Evidence ID: acp-chk-1 (passed: cd client && npx vitest run)" in rendered

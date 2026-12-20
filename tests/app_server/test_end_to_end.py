@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from vibe.app_server._end_to_end import verifies_flow
+from vibe.app_server._end_to_end import is_flow_command, verifies_flow
 
 
 @pytest.mark.parametrize(
@@ -183,3 +183,18 @@ def test_verifies_flow_rejects_non_e2e_or_unverified_evidence(
     command: str, output: str
 ) -> None:
     assert verifies_flow(command, output) is False
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("cd client && npx vitest run tests/e2e/flow.test.ts", "Tests  2 passed (2)"),
+        (
+            ".venv/bin/python -m pytest tests/e2e/test_flow.py -v",
+            "tests/e2e/test_flow.py::test_full_flow PASSED [100%]\n1 passed in 0.42s",
+        ),
+    ],
+)
+def test_cd_and_venv_prefixed_flow_commands_verify(command: str, output: str) -> None:
+    assert is_flow_command(command) is True
+    assert verifies_flow(command, output) is True

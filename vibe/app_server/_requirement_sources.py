@@ -32,6 +32,7 @@ _CHECKBOX_RE = re.compile(r"^\[[ xX]\]\s+")
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _HEADING_NUMBER_RE = re.compile(r"^\d{1,3}[.)]\s+")
+_MAX_FALLBACK_ITEMS = 8
 
 _Heading = tuple[int, int, str]
 
@@ -63,7 +64,8 @@ def _fallback_items(
     omitted = skipped | excluded
     document = [line for i, line in enumerate(lines) if i not in omitted]
     items = _list_items(document)
-    return items if items else _prose_sentences(document)
+    resolved = items if items else _prose_sentences(document)
+    return resolved[:_MAX_FALLBACK_ITEMS]
 
 
 def _visible_lines(prompt: str) -> list[str]:

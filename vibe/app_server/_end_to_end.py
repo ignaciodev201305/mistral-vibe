@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from enum import StrEnum, auto
 import re
-import shlex
 
-_SHELL_META = frozenset(";&|\n\r`$")
+from vibe.app_server._evidence_completion import normalize_check_tokens
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _FLOW_MARKER = re.compile(
     r"(?:^|[/_.:\\-])(?:e2e|end[-_]?to[-_]?end|integrations?|contracts?)(?:$|[/_.:\\-])",
@@ -122,32 +122,7 @@ def _has_positive_flow_expr(expr: str) -> bool:
 
 
 def _tokenize_command(command: str) -> list[str] | None:
-    stripped = command.strip()
-    if not stripped or any(ch in stripped for ch in _SHELL_META):
-        return None
-    try:
-        tokens = shlex.split(stripped)
-    except ValueError:
-        return None
-    if not tokens or _REJECTED_FLAGS.intersection(tokens):
-        return None
-    return tokens
-
-
-def _unwrap_prefix(tokens: list[str]) -> list[str]:
-    match tokens:
-        case ["uv" | "poetry", "run", "--", *rest]:
-            return rest
-        case ["uv" | "poetry", "run", *rest]:
-            return rest
-        case ["npx" | "pnpx" | "bunx", *rest]:
-            return rest
-        case ["npm" | "pnpm" | "yarn", "exec", "--", *rest]:
-            return rest
-        case ["npm" | "pnpm" | "yarn", "exec", *rest]:
-            return rest
-        case _:
-            return tokens
+    return normalize_check_tokens(command)
 
 
 def _is_pytest_flow(args: list[str]) -> bool:
@@ -237,16 +212,29 @@ def _is_node_script_flow(tokens: list[str]) -> bool:
     return not any(not arg.startswith("-") and _UNIT_MARKER.search(arg) for arg in rest)
 
 
+def _is_js_runner_flow(args: list[str]) -> bool:
+    has_flow = False
+    for arg in args:
+        if arg.startswith("-"):
+            continue
+        if _UNIT_MARKER.search(arg):
+            return False
+        if _FLOW_MARKER.search(arg):
+            has_flow = True
+    return has_flow
+
+
 def _classify_command(command: str) -> _Runner | None:
     tokens = _tokenize_command(command)
     if tokens is None:
         return None
-    unwrapped = _unwrap_prefix(tokens)
-    match unwrapped:
+    match tokens:
         case ["python" | "python3", "-m", "pytest", *args] | ["pytest", *args]:
             return _Runner.PYTEST if _is_pytest_flow(args) else None
         case ["playwright", "test", *args] | ["yarn", "playwright", "test", *args]:
             return _Runner.PLAYWRIGHT if _is_playwright_flow(args) else None
+        case ["vitest" | "jest" | "mocha", *args]:
+            return _Runner.NODE_SCRIPT if _is_js_runner_flow(args) else None
         case ["cargo", "test", *args]:
             return _Runner.CARGO if _is_cargo_flow(args) else None
         case _:
