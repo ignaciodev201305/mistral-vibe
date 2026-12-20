@@ -672,3 +672,102 @@ async def test_client_provided_bash_tool_emits_evidence_id(tmp_path: Path) -> No
         if isinstance(b, hp.RustTextContentBlock)
     )
     assert "Evidence ID: acp-chk-1 (passed: cd client && npx vitest run)" in rendered
+
+
+@pytest.mark.asyncio
+async def test_programmatic_bash_embeds_evidence_id_in_structured_content(
+    tmp_path: Path,
+) -> None:
+    session = _SessionEvidence(trace_requirements=False, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="t1"
+    )
+    op_id = "typescript:5:chatcmpl-tool-BBB:0:external:0"
+    out = await session.record(
+        hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(
+                action_id=op_id,
+                call_id=op_id,
+                call=hp.RustRuntimeBuiltinToolCall(
+                    name="file_system.bash", arguments={"command": "npx vitest run"}
+                ),
+            ),
+            tool_result=hp.RustToolSuccessResult(
+                structured_content={"stdout": "Tests  2 passed (2)", "returncode": 0}
+            ),
+        ),
+        context,
+    )
+    assert out.output is not None and out.output.tool_result is not None
+    structured = out.output.tool_result.structured_content
+    assert isinstance(structured, dict)
+    assert structured["evidence_id"] == op_id
+
+
+def test_programmatic_parent_call_id_aliases_checks_and_requirements() -> None:
+    completion = EvidenceCompletion(requirements={"R1": "Pass vitest suite"})
+    completion.record("edit-1", "write_file", {"path": "a.test.ts"}, "", False)
+    op_id = "typescript:5:chatcmpl-tool-BBB:0:external:0"
+    assert completion.record(
+        op_id, "bash", {"command": "npx vitest run"}, "Tests  2 passed (2)", False
+    )
+    payload = {
+        "status": "verified",
+        "checks": ["chatcmpl-tool-BBB"],
+        "open": [],
+        "requirements": [
+            {
+                "id": "R1",
+                "files": ["a.test.ts"],
+                "checks": ["chatcmpl-tool-BBB"],
+                "evidence": "Tests  2 passed (2)",
+                "pending": [],
+            }
+        ],
+    }
+    accepted = completion.evaluate(
+        f"All done.\n<vibe-evidence>{json.dumps(payload, separators=(',', ':'))}</vibe-evidence>"
+    )
+    assert accepted.action == "replace"
+    assert accepted.reason == "verified"
+
+    completion.record("edit-2", "write_file", {"path": "a.test.ts"}, "", False)
+    stale = completion.evaluate(
+        f"Still done.\n<vibe-evidence>{json.dumps(payload, separators=(',', ':'))}</vibe-evidence>"
+    )
+    assert stale.action == "retry"
+    assert stale.reason == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["tools.file_system.bash", "terminal.bash"])
+async def test_dotted_client_bash_with_cmd_and_exit_code_records_passing(
+    tmp_path: Path, tool_name: str
+) -> None:
+    session = _SessionEvidence(trace_requirements=False, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="t1"
+    )
+    out = await session.record(
+        hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(
+                action_id="client-1",
+                call_id="client-1",
+                call=hp.RustProvidedToolCall(
+                    group_name="client",
+                    tool_name=tool_name,
+                    arguments={"cmd": "npx vitest run"},
+                ),
+            ),
+            tool_result=hp.RustToolSuccessResult(
+                structured_content={"exit_code": 0, "output": "Tests  2 passed (2)"}
+            ),
+        ),
+        context,
+    )
+    assert out.output is not None and out.output.tool_result is not None
+    structured = out.output.tool_result.structured_content
+    assert isinstance(structured, dict)
+    assert structured["evidence_id"] == "client-1"
+    rec = session._policy.check_record("client-1")
+    assert rec is not None and rec.passed

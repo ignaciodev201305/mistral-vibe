@@ -368,7 +368,9 @@ class EvidenceCompletion:
                 self._edited_files.append(path)
             self._edited = True
             self._invalidate_checks("edit")
-        command = arguments.get("command")
+        command = (
+            arguments.get("command") if "command" in arguments else arguments.get("cmd")
+        )
         if name != "bash" or not isinstance(command, str):
             if self._cross_component is not None:
                 self._cross_component.record(
@@ -444,11 +446,34 @@ class EvidenceCompletion:
             self._report = report
         return decision
 
+    @staticmethod
+    def _programmatic_parent(call_id: str) -> str | None:
+        if not call_id.startswith("typescript:"):
+            return None
+        parts = call_id.split(":")
+        min_parts = 6
+        return parts[2] if len(parts) >= min_parts and parts[2] else None
+
+    def _expand_check_id(self, check: str) -> list[str]:
+        if check in self._checks:
+            return [check]
+        return [cid for cid in self._checks if self._programmatic_parent(cid) == check]
+
+    def _stale_match(self, check: str) -> tuple[CheckRecord, str] | None:
+        if check in self._invalidated:
+            return self._invalidated[check]
+        for cid, entry in self._invalidated.items():
+            if self._programmatic_parent(cid) == check:
+                return entry
+        return None
+
     def _validate_report(self, report: _Report, body: str) -> Decision:
+        resolved_checks: list[str] = []
         for check in report.checks:
-            if check not in self._checks:
-                if check in self._invalidated:
-                    rec, inv_reason = self._invalidated[check]
+            matched = self._expand_check_id(check)
+            if not matched:
+                if (stale := self._stale_match(check)) is not None:
+                    rec, inv_reason = stale
                     return self._problem(
                         "stale",
                         f"Rejected stale check: {check} ({rec.command}): invalidated after {inv_reason}.",
@@ -456,7 +481,18 @@ class EvidenceCompletion:
                 return self._problem(
                     "unknown", f"Unknown check {check}: never emitted by the harness."
                 )
+            for cid in matched:
+                if cid not in resolved_checks:
+                    resolved_checks.append(cid)
+        report.checks = resolved_checks
         if self._trace is not None and isinstance(report, _TracedReport):
+            for row in report.requirements:
+                expanded_row: list[str] = []
+                for cid in row.checks:
+                    for resolved in self._expand_check_id(cid) or [cid]:
+                        if resolved not in expanded_row:
+                            expanded_row.append(resolved)
+                row.checks = expanded_row
             issues = self._trace.validate(
                 report.requirements, report.status, report.checks
             )

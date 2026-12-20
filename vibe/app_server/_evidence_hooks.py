@@ -39,11 +39,17 @@ _TRACKED_CLIENT_TOOLS = frozenset({
 
 def _tracked_tool_call(call: object) -> tuple[str, Mapping[str, object]] | None:
     if isinstance(call, hp.RustRuntimeBuiltinToolCall):
-        return call.name.removeprefix("file_system."), call.arguments
+        leaf = call.name.rsplit(".", 1)[-1]
+        name = (
+            leaf
+            if leaf in _TRACKED_CLIENT_TOOLS
+            else call.name.removeprefix("file_system.")
+        )
+        return name, call.arguments
     if isinstance(call, hp.RustProvidedToolCall):
-        short = call.tool_name.removeprefix("file_system.")
-        if short in _TRACKED_CLIENT_TOOLS:
-            return short, call.arguments
+        leaf = call.tool_name.rsplit(".", 1)[-1]
+        if leaf in _TRACKED_CLIENT_TOOLS:
+            return leaf, call.arguments
     return None
 
 
@@ -321,8 +327,20 @@ class _SessionEvidence:
         if name == "bash":
             # Bash reports nonzero exits as successful tool executions.
             if isinstance(data, dict):
-                failed |= data.get("returncode") != 0 or bool(data.get("timed_out"))
-                output = str(data.get("stdout", ""))
+                code = data.get(
+                    "returncode", data.get("exit_code", data.get("exitCode", 0))
+                )
+                failed |= code != 0 or bool(data.get("timed_out"))
+                if "stdout" in data:
+                    output = str(data.get("stdout", ""))
+                elif "output" in data:
+                    output = str(data.get("output", ""))
+                elif result.content:
+                    output = "\n".join(
+                        block.text
+                        for block in result.content
+                        if isinstance(block, hp.RustTextContentBlock)
+                    )
             elif result.content:
                 output = "\n".join(
                     block.text
@@ -338,11 +356,14 @@ class _SessionEvidence:
             self._packet.record(call_id, name, arguments, data, result.meta, passed)
 
         note: str | None = None
+        structured_update: dict[str, object] | None = None
         if name == "bash" and (rec := policy.check_record(call_id)) is not None:
             status = "passed" if rec.passed else "failed"
             note = f"\nEvidence ID: {rec.call_id} ({status}: {rec.command})"
             if rec.flow:
                 note += " Flow test passed."
+            if isinstance(data, dict):
+                structured_update = {**data, "evidence_id": rec.call_id}
         elif (
             name in {"write_file", "edit", "search_replace"}
             and not failed
@@ -362,7 +383,10 @@ class _SessionEvidence:
         if not blocks:
             blocks.append(hp.RustTextContentBlock(text=structured_content_text(data)))
         blocks.append(hp.RustTextContentBlock(text=note))
-        return result.model_copy(update={"content": blocks})
+        update: dict[str, object] = {"content": blocks}
+        if structured_update is not None:
+            update["structured_content"] = structured_update
+        return result.model_copy(update=update)
 
     async def review(
         self, event: hp.RustCompletionHookInput, context: HookContext
