@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+import mistralai_vibe_local_harness.protocol as hp
+from mistralai_vibe_local_harness.vibe import HookContext, LocalRuntimeAdapterConfig
 from vibe.app_server._evidence_completion import EvidenceCompletion
+from vibe.app_server._evidence_hooks import _SessionEvidence
 
 
 def _evidence(
@@ -319,3 +323,268 @@ def test_a_question_after_an_edit_can_report_the_missing_input() -> None:
         )
     )
     assert result.text == "Which backend?"
+
+
+def test_distinguishes_stale_ids_from_invented_ids_and_rejects_echo_labels() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion, "edit-1")
+    _record_bash(completion, "check-old", command="uv run pytest tests/test_a.py")
+    _record_edit(completion, "edit-2", name="search_replace")
+
+    # Echoing a fake label must never register a check.
+    completion.record(
+        call_id="echo-1",
+        name="bash",
+        arguments={"command": 'echo "Evidence ID: PY-TOOLS"'},
+        output="Evidence ID: PY-TOOLS",
+        failed=False,
+    )
+    assert completion.check_record("echo-1") is None
+
+    stale = completion.evaluate(_answer("Done.", checks=["check-old"]))
+    assert stale.action == "retry"
+    assert stale.reason == "stale"
+    assert "check-old" in stale.text
+    assert "invalidated after edit" in stale.text
+
+    invented = completion.evaluate(_answer("Done.", checks=["PY-TOOLS"]))
+    assert invented.action == "replace"
+    assert invented.reason == "exhausted"
+    assert "PY-TOOLS" in invented.text
+    assert "never emitted" in invented.text
+    assert "Done." not in invented.text
+
+
+def test_state_summary_preserves_changes_valid_and_invalidated_checks() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion, "edit-1")
+    _record_bash(completion, "check-1", command="uv run pytest tests/test_a.py")
+    summary_valid = completion.state_summary()
+    assert "Edited files: example.py." in summary_valid
+    assert "Valid checks: check-1 (uv run pytest tests/test_a.py)." in summary_valid
+
+    _record_edit(completion, "edit-2", name="search_replace")
+    summary_stale = completion.state_summary()
+    assert "Invalidated checks (rerun required): check-1" in summary_stale
+
+
+def test_exhausted_retry_preserves_safe_summary_without_leaking_draft() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion, "edit-1")
+    _record_bash(completion, "check-1", command="uv run pytest tests/test_a.py")
+
+    first = completion.evaluate(_answer("Secret draft 1", checks=["PY-TOOLS"]))
+    assert first.action == "retry"
+    assert first.reason == "unknown"
+
+    _record_bash(completion, "check-2", command="uv run pytest tests/test_b.py")
+    second = completion.evaluate(_answer("Secret draft 2", checks=["PY-CIT-TOOLS"]))
+
+    assert second.action == "replace"
+    assert second.reason == "exhausted"
+    assert "Partial result. Verification incomplete." in second.text
+    assert "Changes: example.py." in second.text
+    assert "Valid checks: check-2 (uv run pytest tests/test_b.py)." in second.text
+    assert "Pending:" in second.text
+    assert "PY-TOOLS" in second.text
+    assert "PY-CIT-TOOLS" in second.text
+    assert "Secret draft 1" not in second.text
+    assert "Secret draft 2" not in second.text
+    assert "<vibe-evidence>" not in second.text
+
+
+@pytest.mark.asyncio
+async def test_compact_tool_carries_history_once_without_reusing_ids(
+    tmp_path: Path,
+) -> None:
+    session = _SessionEvidence(adversarial_review=False)
+    config = LocalRuntimeAdapterConfig.at(cwd=tmp_path)
+    context = HookContext(config=config, messages=(), turn_id="first")
+    start = hp.RustPreAgentTurnHookInput(user_content=[])
+    await session.start(start, context)
+    for cid, call in [
+        (
+            "check1",
+            hp.RustRuntimeBuiltinToolCall(
+                name="file_system.bash", arguments={"command": "pytest"}
+            ),
+        ),
+        (
+            "compact",
+            hp.RustProvidedToolCall(group_name="vibe", tool_name="compact_context"),
+        ),
+    ]:
+        event = hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(action_id=cid, call_id=cid, call=call),
+            tool_result=hp.RustToolSuccessResult(structured_content={"returncode": 0}),
+        )
+        await session.record(event, context)
+    second = await session.start(
+        start, HookContext(config=config, messages=(), turn_id="second")
+    )
+    assert "check1 (pytest)" in second.model_dump_json()
+    assert "expired" in second.model_dump_json()
+    third = await session.start(
+        start, HookContext(config=config, messages=(), turn_id="third")
+    )
+    assert "check1" not in third.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_edits_survive_compaction_without_exposing_tool_contents(
+    tmp_path: Path,
+) -> None:
+    config = LocalRuntimeAdapterConfig.at(cwd=tmp_path)
+    context = HookContext(
+        config=config,
+        messages=(),
+        session_id="local",
+        session_root=tmp_path,
+        turn_id="first",
+    )
+    start = hp.RustPreAgentTurnHookInput(
+        user_content=[hp.RustTextContentBlock(text="Save the snapshot")]
+    )
+    session = _SessionEvidence(
+        trace_requirements=True, adversarial_review=False, persistent_task_state=True
+    )
+    await session.start(start, context)
+    for cid, call in [
+        (
+            "write",
+            hp.RustRuntimeBuiltinToolCall(
+                name="file_system.write_file",
+                arguments={"path": "snapshot.py", "content": "private source"},
+            ),
+        ),
+        (
+            "check",
+            hp.RustRuntimeBuiltinToolCall(
+                name="file_system.bash",
+                arguments={"command": "pytest -k private_option"},
+            ),
+        ),
+        (
+            "compact",
+            hp.RustProvidedToolCall(group_name="vibe", tool_name="compact_context"),
+        ),
+    ]:
+        await session.record(
+            hp.RustPostToolCallHookInput(
+                tool_call=hp.RustHookToolCall(action_id=cid, call_id=cid, call=call),
+                tool_result=hp.RustToolSuccessResult(
+                    structured_content={"returncode": 0, "stdout": "private output"}
+                ),
+            ),
+            context,
+        )
+    snapshot = (tmp_path / "task-state.json").read_text()
+    assert "private" not in snapshot
+    assert json.loads(snapshot)["status"] == "in_progress"
+    assert json.loads(snapshot)["files"] == ["snapshot.py"]
+    assert json.loads(snapshot)["checks"]
+    follow_up = hp.RustPreAgentTurnHookInput(
+        user_content=[hp.RustTextContentBlock(text="Continue")]
+    )
+    other = _SessionEvidence(
+        trace_requirements=True, adversarial_review=False, persistent_task_state=True
+    )
+    next_context = HookContext(
+        config=config,
+        messages=(),
+        session_id="local",
+        session_root=tmp_path,
+        turn_id="second",
+    )
+    resumed = await other.start(follow_up, next_context)
+    assert "snapshot.py" in resumed.model_dump_json()
+    child = HookContext(
+        config=config,
+        messages=(),
+        session_id="local",
+        session_root=tmp_path,
+        parent_session_id="parent",
+        turn_id="second",
+    )
+    assert "snapshot.py" not in (await other.start(follow_up, child)).model_dump_json()
+    disabled = _SessionEvidence(adversarial_review=False)
+    assert (
+        "snapshot.py"
+        not in (await disabled.start(follow_up, next_context)).model_dump_json()
+    )
+
+
+def test_retry_snapshot_keeps_counterexample_without_the_rejected_draft() -> None:
+    policy = EvidenceCompletion(persistent_task_state=True)
+    _record_edit(policy)
+    _record_bash(policy, "check-1")
+    decision = policy.challenge("Duplicate rows", "Insert twice")
+    state = policy.task_snapshot("s", "t", "/tmp", decision)
+    assert state is not None
+    assert state.status == "retry"
+    assert state.risks == ["Duplicate rows"]
+    assert state.pending
+    assert state.checks == []
+
+
+@pytest.mark.asyncio
+async def test_only_explicit_continuation_carries_prior_planning_into_new_edits(
+    tmp_path: Path,
+) -> None:
+    from vibe.app_server._task_state import TaskState, load_task_state, save_task_state
+
+    config = LocalRuntimeAdapterConfig.at(cwd=tmp_path)
+    prior = TaskState(
+        session_id="local",
+        cwd=str(tmp_path),
+        turn_id="first",
+        status="partial",
+        requirements=["Restore snapshot"],
+        decisions=["Keep format"],
+        files=["old.py"],
+        checks=["pytest passed"],
+        pending=["Test restore"],
+    )
+    save_task_state(tmp_path, prior)
+    hooks = _SessionEvidence(
+        trace_requirements=True, adversarial_review=False, persistent_task_state=True
+    )
+    for turn, prompt in [("second", "Continúa"), ("third", "Build unrelated widget")]:
+        context = HookContext(
+            config=config,
+            messages=(),
+            session_id="local",
+            session_root=tmp_path,
+            turn_id=turn,
+        )
+        await hooks.start(
+            hp.RustPreAgentTurnHookInput(
+                user_content=[hp.RustTextContentBlock(text=prompt)]
+            ),
+            context,
+        )
+        await hooks.record(
+            hp.RustPostToolCallHookInput(
+                tool_call=hp.RustHookToolCall(
+                    action_id=turn,
+                    call_id=turn,
+                    call=hp.RustRuntimeBuiltinToolCall(
+                        name="file_system.write_file",
+                        arguments={"path": f"{turn}.py", "content": "x=1"},
+                    ),
+                ),
+                tool_result=hp.RustToolSuccessResult(),
+            ),
+            context,
+        )
+        state = load_task_state(tmp_path, "local", str(tmp_path))
+        assert state is not None and state.checks == []
+        if turn == "second":
+            assert state.requirements == prior.requirements
+            assert state.decisions == prior.decisions
+            assert state.pending == prior.pending
+            assert set(state.files) == {"old.py", "second.py"}
+        else:
+            assert state.files == ["third.py"]
+            assert state.decisions == state.pending == []
+            assert state.requirements == [prompt]

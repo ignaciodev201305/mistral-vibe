@@ -182,7 +182,7 @@ class ReviewPacket:
             case _:
                 return
 
-    def render(self) -> str:
+    def render(self, *, flow_checks: tuple[str, ...] = ()) -> str:
         omissions = list(self._omitted)
 
         def recent(
@@ -208,6 +208,10 @@ class ReviewPacket:
         }
         if self._cross_component is not None:
             payload["cross_component"] = self._cross_component.summary()
+        if flow_checks:
+            payload["flow_checks"] = [
+                self._call_id(cid) for cid in flow_checks[:_MAX_CHECKS]
+            ]
         if self._invariants is not None:
             payload["invariants"] = self._invariants.summary()
         return json.dumps(payload, ensure_ascii=False)

@@ -378,3 +378,74 @@ def test_static_lint_command_does_not_broadly_verify_multiple_subsystems() -> No
         "api",
         "services",
     }
+
+
+def test_end_to_end_only_requires_flow_for_multiple_production_components() -> None:
+    policy = EvidenceCompletion(end_to_end=True)
+    policy.record("a", "write_file", {"path": "api/routes.py"}, "", False)
+    policy.record("t", "write_file", {"path": "tests/db/test_repo.py"}, "", False)
+    policy.record("unit", "bash", {"command": "pytest"}, "2 passed", False)
+    assert policy.evaluate(_answer("Done", checks=["unit"])).reason == "verified"
+
+
+def test_end_to_end_requires_fresh_cited_flow_and_accepts_honest_partial() -> None:
+    policy = EvidenceCompletion(end_to_end=True)
+    policy.record("a", "write_file", {"path": "api/routes.py"}, "", False)
+    policy.record(
+        "old", "bash", {"command": "npm run test:e2e"}, "1 passed (1.2s)", False
+    )
+    policy.record("b", "edit", {"path": "db/repo.py"}, "", False)
+    policy.record("suite", "bash", {"command": "pytest"}, "2 passed", False)
+    decision = policy.evaluate(_answer("Done", checks=["suite"]))
+    assert decision.reason == "end_to_end"
+    assert "api" in decision.text and "persistence" in decision.text
+    result = policy.evaluate(
+        _answer(
+            "Partial", status="partial", checks=[], open_issues=["Cannot run browser"]
+        )
+    )
+    assert result.reason == "partial"
+    assert "Cannot run browser" in result.text
+
+
+def test_end_to_end_ignores_uncited_flow_and_accepts_fresh_evidence() -> None:
+    policy = EvidenceCompletion(end_to_end=True)
+    policy.record("a", "write_file", {"path": "api/routes.py"}, "", False)
+    policy.record("b", "write_file", {"path": "client/src/ui.ts"}, "", False)
+    for suffix in ("1", "2"):
+        policy.record(
+            "suite" + suffix, "bash", {"command": "pytest"}, "2 passed", False
+        )
+        policy.record(
+            "flow" + suffix,
+            "bash",
+            {"command": "npm run test:e2e"},
+            "1 passed (1.2s)",
+            False,
+        )
+        if suffix == "1":
+            assert (
+                policy.evaluate(_answer("Done", checks=["suite1"])).reason
+                == "end_to_end"
+            )
+    decision = policy.evaluate(_answer("Done", checks=["suite2", "flow2"]))
+    assert decision.reason == "verified"
+    assert decision.flow_checks == ("flow2",)
+
+
+def test_failed_browser_flow_cannot_be_hidden_by_another_passing_flow() -> None:
+    policy = EvidenceCompletion(end_to_end=True)
+    policy.record("a", "write_file", {"path": "api/routes.py"}, "", False)
+    policy.record("b", "write_file", {"path": "client/src/ui.ts"}, "", False)
+    policy.record("browser", "bash", {"command": "npm run test:e2e"}, "1 failed", True)
+    policy.record("suite", "bash", {"command": "pytest"}, "2 passed", False)
+    policy.record(
+        "flow",
+        "bash",
+        {"command": "pytest tests/e2e/test_flow.py"},
+        "1 passed in 0.02s",
+        False,
+    )
+    decision = policy.evaluate(_answer("Done", checks=["suite", "flow"]))
+    assert decision.reason == "failed"
+    assert "browser" in decision.text

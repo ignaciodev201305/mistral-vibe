@@ -294,3 +294,26 @@ def test_partial_requirement_pending_work_is_visible_in_the_response() -> None:
     assert "pending measurement" in decision.text
     assert "GUI" in decision.text
     assert "<vibe-evidence>" not in decision.text
+
+
+def test_end_to_end_requires_a_quote_from_the_cited_flow() -> None:
+    policy = EvidenceCompletion(
+        requirements={"R1": "Reload saved data"}, end_to_end=True
+    )
+    files = ["api/routes.py", "db/repo.py"]
+    for path in files:
+        policy.record(path, "write_file", {"path": path}, "", False)
+    policy.record(
+        "suite", "bash", {"command": "pytest"}, "unrelated unit result", False
+    )
+    policy.record(
+        "flow",
+        "bash",
+        {"command": "pytest tests/e2e/test_flow.py -q"},
+        "1 passed in 0.02s",
+        False,
+    )
+    checks = ["suite", "flow"]
+    row = _row("R1", files=files, checks=checks, evidence="unrelated unit result")
+    decision = policy.evaluate(_answer("Done", requirements=[row], checks=checks))
+    assert decision.reason == "end_to_end"

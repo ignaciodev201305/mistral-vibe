@@ -23,6 +23,9 @@ Challenge only a concrete risk grounded in the changes. Give a minimal safe loca
 reproduction and expected behavior. You cannot execute tests. Never claim reproduction.
 When cross_component is present, inspect subsystem boundaries, contract drift, and
 unverified affected components.
+When flow_checks is present, inspect those check IDs for a scenario exercising
+the changed boundary. Challenge unrelated tests or missing observable outcomes
+with a concrete counterexample, including ambiguous inputs or concurrent actors.
 When invariants is present, check for violations of any listed invariant,
 unverified relevant invariants, or silent regressions of those guarantees.
 Return only JSON: {"verdict":"clear"} if no concrete counterexample is supported,

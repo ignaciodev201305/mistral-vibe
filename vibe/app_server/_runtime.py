@@ -2323,7 +2323,11 @@ class HarnessProcess:
     ) -> UnifiedSessionContext:
         capabilities = context_capabilities(runtime_type)
         evidence_hooks = None
-        invariant_driven = os.getenv("VIBE_INVARIANT_DRIVEN") == "1"
+        persistent_task_state = os.getenv("VIBE_PERSISTENT_TASK_STATE") == "1"
+        end_to_end = (
+            persistent_task_state or os.getenv("VIBE_END_TO_END_VERIFICATION") == "1"
+        )
+        invariant_driven = end_to_end or os.getenv("VIBE_INVARIANT_DRIVEN") == "1"
         cross_component = (
             invariant_driven or os.getenv("VIBE_CROSS_COMPONENT_REASONING") == "1"
         )
@@ -3737,6 +3741,9 @@ class HarnessProcess:
                 adversarial_review=adversarial_review,
                 cross_component=cross_component,
                 invariant_driven=invariant_driven,
+                end_to_end=end_to_end,
+                persistent_task_state=persistent_task_state
+                and config.session_logging.enabled,
             )
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None

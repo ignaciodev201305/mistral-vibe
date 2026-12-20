@@ -9,13 +9,14 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vibe.app_server._requirement_trace import RequirementResult, RequirementTrace
 
 if TYPE_CHECKING:
     from vibe.app_server._cross_component import CrossComponentTracker
     from vibe.app_server._invariants import InvariantTracker
+    from vibe.app_server._task_state import TaskState
 
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
@@ -64,11 +65,25 @@ class _TracedReport(_Report):
     requirements: list[RequirementResult]
 
 
+class _TaskReport(_TracedReport):
+    decisions: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CheckRecord:
+    call_id: str
+    command: str
+    passed: bool
+    flow: bool = False
+
+
 @dataclass(frozen=True)
 class Decision:
     action: Literal["accept", "replace", "retry"]
     text: str
     reason: str
+    flow_checks: tuple[str, ...] = ()
 
 
 class EvidenceCompletion:
@@ -78,12 +93,18 @@ class EvidenceCompletion:
         *,
         cross_component: bool = False,
         invariant_driven: bool = False,
+        end_to_end: bool = False,
+        persistent_task_state: bool = False,
         prompt: str | None = None,
         cwd: str | Path | None = None,
     ) -> None:
         self._trace = RequirementTrace(requirements) if requirements else None
         self._cross_component: CrossComponentTracker | None = None
-        if cross_component:
+        self._end_to_end = end_to_end
+        self._persistent_task_state = persistent_task_state
+        self._report: _TaskReport | None = None
+        self._review_risk: str | None = None
+        if cross_component or end_to_end:
             from vibe.app_server._cross_component import CrossComponentTracker
 
             self._cross_component = CrossComponentTracker(cwd=cwd)
@@ -95,9 +116,124 @@ class EvidenceCompletion:
             if tracker.has_invariants:
                 self._invariants = tracker
         self._edited = False
-        self._checks: dict[str, bool] = {}
+        self._edited_files: list[str] = []
+        self._checks: dict[str, CheckRecord] = {}
+        self._invalidated: dict[str, tuple[CheckRecord, str]] = {}
+        self._last_invalidated: list[CheckRecord] = []
         self._failed: dict[str, str] = {}
         self._retry_reason: str | None = None
+
+    def task_snapshot(
+        self,
+        session_id: str,
+        turn_id: str,
+        cwd: str,
+        decision: Decision | None,
+        *,
+        continuation: TaskState | None = None,
+    ) -> TaskState | None:
+        """Describe progress without exporting tool output or reusable proof."""
+        if not self._edited:
+            return None
+        from vibe.app_server._task_state import TaskState
+
+        status: Literal["in_progress", "retry", "partial", "verified"] = "in_progress"
+        pending: list[str] = []
+        report = None
+        if decision is not None:
+            if decision.action == "retry":
+                status = "retry"
+                pending.append(f"Repeat checks after correction ({decision.reason})")
+            elif decision.reason == "verified":
+                status = "verified"
+                report = self._report
+            elif decision.reason == "partial":
+                status = "partial"
+                report = self._report
+                if report:
+                    pending.extend(report.open)
+            else:
+                status = "partial"
+                pending.append(f"Verification incomplete ({decision.reason})")
+        risks = list(report.risks) if report else []
+        if self._review_risk and status != "verified":
+            risks.append(self._review_risk)
+        checks = []
+        for rec in self._checks.values():
+            runner = rec.command.split()[0]
+            outcome = "passed" if rec.passed else "failed"
+            kind = "flow" if rec.flow else "check"
+            checks.append(f"{runner} {kind}: {outcome}")
+        if self._invalidated and not checks:
+            pending.append("Rerun invalidated checks")
+        requirements = (
+            [text for key, text in self._trace.sources.items() if key != "review"]
+            if self._trace
+            else []
+        )
+        decisions = list(report.decisions) if report else []
+        files = list(self._edited_files)
+        if continuation is not None:
+            # Carry context forward without importing any old validation state.
+            requirements = continuation.requirements or requirements
+            decisions.extend(continuation.decisions)
+            files.extend(continuation.files)
+            if status != "verified":
+                risks.extend(continuation.risks)
+                if report is None:
+                    pending.extend(continuation.pending)
+        return TaskState(
+            session_id=session_id,
+            turn_id=turn_id,
+            cwd=cwd,
+            status=status,
+            requirements=requirements,
+            decisions=decisions,
+            risks=risks,
+            pending=pending,
+            files=files,
+            checks=checks,
+        )
+
+    def check_record(self, call_id: str) -> CheckRecord | None:
+        return self._checks.get(call_id)
+
+    def last_invalidated(self) -> tuple[CheckRecord, ...]:
+        return tuple(self._last_invalidated)
+
+    def state_summary(self) -> str:
+        parts: list[str] = []
+        if self._edited_files:
+            parts.append("Edited files: " + ", ".join(self._edited_files) + ".")
+        valid = [rec for rec in self._checks.values() if rec.passed]
+        if valid:
+            parts.append(
+                "Valid checks: "
+                + ", ".join(f"{rec.call_id} ({rec.command})" for rec in valid)
+                + "."
+            )
+        if self._invalidated:
+            parts.append(
+                "Invalidated checks (rerun required): "
+                + ", ".join(
+                    f"{rec.call_id} ({rec.command}, {reason})"
+                    for rec, reason in self._invalidated.values()
+                )
+                + "."
+            )
+        if self._failed:
+            parts.append(
+                "Failed checks (rerun required): "
+                + ", ".join(f"{cid} ({cmd})" for cmd, cid in self._failed.items())
+                + "."
+            )
+        return " ".join(parts)
+
+    def _invalidate_checks(self, reason: str) -> None:
+        self._last_invalidated = list(self._checks.values())
+        for call_id, rec in self._checks.items():
+            self._invalidated[call_id] = (rec, reason)
+        self._checks.clear()
 
     def record(
         self,
@@ -107,11 +243,15 @@ class EvidenceCompletion:
         output: str,
         failed: bool,
     ) -> bool:
+        self._last_invalidated = []
         if name in {"write_file", "edit", "search_replace"} and not failed:
+            path = arguments.get("path") or arguments.get("file_path")
             if self._trace is not None:
-                self._trace.edited(arguments.get("path") or arguments.get("file_path"))
+                self._trace.edited(path)
+            if isinstance(path, str) and path and path not in self._edited_files:
+                self._edited_files.append(path)
             self._edited = True
-            self._checks.clear()
+            self._invalidate_checks("edit")
         command = arguments.get("command")
         if name != "bash" or not isinstance(command, str):
             if self._cross_component is not None:
@@ -124,8 +264,15 @@ class EvidenceCompletion:
                 )
             return False
         command = command.strip()
+        flow = False
+        if self._end_to_end:
+            from vibe.app_server._end_to_end import is_flow_command, verifies_flow
+
+            flow = is_flow_command(command)
+            if flow and not failed:
+                failed = not verifies_flow(command, output)
         if (
-            not _RUNNER.match(command)
+            not (_RUNNER.match(command) or flow)
             or any(c in command for c in ";&|\n`$")
             or {
                 "--version",
@@ -142,7 +289,10 @@ class EvidenceCompletion:
             self._invariants.record(
                 call_id, name, arguments, output, failed=failed, passed_check=passed
             )
-        self._checks[call_id] = passed
+        self._checks[call_id] = CheckRecord(
+            call_id=call_id, command=command, passed=passed, flow=flow and passed
+        )
+        self._invalidated.pop(call_id, None)
         if self._cross_component is not None:
             self._cross_component.record(
                 call_id, name, arguments, failed=failed, passed_check=passed
@@ -169,6 +319,8 @@ class EvidenceCompletion:
             )
         try:
             schema = _TracedReport if self._trace is not None else _Report
+            if self._persistent_task_state and self._trace is not None:
+                schema = _TaskReport
             report = schema.model_validate_json(line[len(_TAG) : -len(_END)])
         except ValidationError:
             detail = "Invalid evidence JSON or fields."
@@ -179,12 +331,26 @@ class EvidenceCompletion:
                     + "."
                 )
             return self._problem("format", detail)
-        return self._validate_report(report, body)
+        decision = self._validate_report(report, body)
+        if isinstance(report, _TaskReport) and decision.reason in {
+            "verified",
+            "partial",
+        }:
+            self._report = report
+        return decision
 
     def _validate_report(self, report: _Report, body: str) -> Decision:
         for check in report.checks:
             if check not in self._checks:
-                return self._problem("unknown", f"Unknown or stale check: {check}.")
+                if check in self._invalidated:
+                    rec, inv_reason = self._invalidated[check]
+                    return self._problem(
+                        "stale",
+                        f"Rejected stale check: {check} ({rec.command}): invalidated after {inv_reason}.",
+                    )
+                return self._problem(
+                    "unknown", f"Unknown check {check}: never emitted by the harness."
+                )
         if self._trace is not None and isinstance(report, _TracedReport):
             issues = self._trace.validate(
                 report.requirements, report.status, report.checks
@@ -206,13 +372,42 @@ class EvidenceCompletion:
             return self._problem(
                 "failed", "Rerun failed checks: " + ", ".join(self._failed.values())
             )
-        if not report.checks or not all(self._checks[check] for check in report.checks):
+        if not report.checks or not all(
+            self._checks[check].passed for check in report.checks
+        ):
             return self._problem(
                 "unverified", "Cite a passing check after the last edit."
             )
         if problem := self._coverage_problem(report.checks, body):
             return problem
-        return Decision("replace", body.rstrip(), "verified")
+        flow_checks: tuple[str, ...] = ()
+        if self._end_to_end and self._cross_component is not None:
+            impact = self._cross_component.summary(report.checks)
+            if impact["multi_component"]:
+                cited = set(report.checks)
+                trace = self._trace
+                if trace is not None and isinstance(report, _TracedReport):
+                    cited.intersection_update(
+                        check
+                        for row in report.requirements
+                        for check in row.checks
+                        if trace.supports(check, row.evidence)
+                    )
+                flow_checks = tuple(
+                    cid
+                    for cid, rec in self._checks.items()
+                    if rec.flow and cid in cited
+                )
+                if not flow_checks:
+                    return self._problem(
+                        "end_to_end",
+                        "Missing passing end-to-end evidence across "
+                        + ", ".join(impact["edited_components"])
+                        + ". Exercise the boundary with a named integration, contract or "
+                        "end-to-end test and cite it for the relevant requirement. "
+                        "If unavailable, report partial.",
+                    )
+        return Decision("replace", body.rstrip(), "verified", flow_checks)
 
     def _coverage_problem(self, checks: list[str], body: str) -> Decision | None:
         if self._invariants is not None:
@@ -255,6 +450,7 @@ class EvidenceCompletion:
         return Decision("replace", body.rstrip(), "partial")
 
     def challenge(self, risk: str, steps: str) -> Decision:
+        self._review_risk = risk
         if self._trace is not None:
             self._trace.require_counterexample(risk)
         return self._problem(
@@ -267,15 +463,40 @@ class EvidenceCompletion:
             "list the risk in that row's pending items.",
         )
 
+    def _exhausted_summary(self, detail: str) -> str:
+        # Never publish the discarded claim of success as part of the fallback.
+        lines = ["Partial result. Verification incomplete."]
+        if self._edited_files:
+            lines.append("Changes: " + ", ".join(self._edited_files) + ".")
+        valid = [rec for rec in self._checks.values() if rec.passed]
+        if valid:
+            lines.append(
+                "Valid checks: "
+                + ", ".join(f"{rec.call_id} ({rec.command})" for rec in valid)
+                + "."
+            )
+        else:
+            lines.append("Valid checks: none.")
+        pending = list(
+            dict.fromkeys(
+                item
+                for item in (
+                    self._retry_reason,
+                    detail,
+                    *(
+                        f"Failed check {cid} ({cmd})"
+                        for cmd, cid in self._failed.items()
+                    ),
+                )
+                if item
+            )
+        )
+        lines.append("Pending: " + " ".join(pending))
+        return "\n".join(lines)
+
     def _problem(self, reason: str, detail: str) -> Decision:
         if self._retry_reason is not None:
-            # Never publish the discarded claim of success as part of the fallback.
-            details = dict.fromkeys((self._retry_reason, detail))
-            return Decision(
-                "replace",
-                "Partial result. Verification incomplete. " + " ".join(details),
-                "exhausted",
-            )
+            return Decision("replace", self._exhausted_summary(detail), "exhausted")
         self._retry_reason = detail
         if self._trace is not None:
             self._trace.invalidate()
@@ -284,10 +505,12 @@ class EvidenceCompletion:
         if self._invariants is not None:
             self._invariants.invalidate()
         # A correction must produce new evidence, not just drop an open issue.
-        self._checks.clear()
+        self._invalidate_checks("retry")
+        summary = self.state_summary()
+        state_note = f" {summary}" if summary else ""
         return Decision(
             "retry",
-            f"{detail} Correct the problem and rerun relevant checks if permitted. "
+            f"{detail}{state_note} Correct the problem and rerun relevant checks if permitted. "
             "Use a standalone bash test command and cite the new Evidence ID. "
             "If unresolved, report partial with open issues. End with the required <vibe-evidence> line.",
             reason,

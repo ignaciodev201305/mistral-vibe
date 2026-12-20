@@ -474,6 +474,9 @@ def _match_check_components(
         idx += 1
         if not token:
             continue
+        # Python's module switch is not pytest's marker selector.
+        if token == "-m" and tokens[idx - 2] in {"python", "python3"}:
+            continue
         if token in _SCOPING_FLAGS:
             has_scope = True
             if idx < len(tokens):

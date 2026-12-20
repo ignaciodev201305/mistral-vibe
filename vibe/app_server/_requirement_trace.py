@@ -44,6 +44,9 @@ class RequirementTrace:
             hash(line.strip()) for line in output.splitlines() if line.strip()
         }
 
+    def supports(self, check: str, evidence: str) -> bool:
+        return hash(evidence) in self._outputs.get(check, ())
+
     def validate(
         self,
         rows: list[RequirementResult],
@@ -77,8 +80,7 @@ class RequirementTrace:
             ):
                 issues.append(f"{row.id}: cite only listed passing checks.")
             elif not row.evidence or not any(
-                hash(row.evidence) in self._outputs.get(check, ())
-                for check in row.checks
+                self.supports(check, row.evidence) for check in row.checks
             ):
                 issues.append(f"{row.id}: quote a line from a current passing check.")
             elif row.id == "review" and hash(row.evidence) in self._prior_lines:

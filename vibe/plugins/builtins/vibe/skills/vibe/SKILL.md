@@ -213,6 +213,30 @@ correction budget, and includes a compact `invariants` summary in the
 adversarial review packet. Prompts without explicit invariants and read-only
 turns are unaffected. No extra LLM calls are added.
 
+Set `VIBE_END_TO_END_VERIFICATION=1` on the local app server to enable all five
+checks above and require a passing flow test for edits spanning multiple
+production components. Run an integration, contract or end-to-end scenario
+after the last edit, for example `python -m pytest tests/e2e/test_flow.py -v`.
+Keep the component checks, cite the flow's Evidence ID and quote its output
+for the relevant requirement. A generic suite total alone is insufficient.
+The existing reviewer receives the cited flow IDs to assess relevance.
+If a required service or permission is unavailable, report partial and explain
+the gap. This policy does not run commands or grant permissions.
+
+Set `VIBE_PERSISTENT_TASK_STATE=1` to enable the six checks above and keep a
+bounded summary of the last edited task in `task-state.json` under the local
+session directory when session logging is enabled. A main turn can report
+optional `decisions` and `risks` arrays in its private evidence JSON. The
+summary records requirements, files, check outcomes and pending work. It
+excludes raw tool output and discarded drafts. Keep sensitive data out of
+task notes. The summary is private to the session and working directory.
+
+After reopening or compacting a session, earlier results are historical.
+Rerun relevant checks before claiming verification. A short continuation
+such as `continue` or `continúa` retains unresolved task context on the next
+edit. Other edits replace it. Read-only questions leave it intact.
+Disabling this option stops checkpointing without deleting existing files.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.vibe/config.d/*.toml` files, they are read-only
