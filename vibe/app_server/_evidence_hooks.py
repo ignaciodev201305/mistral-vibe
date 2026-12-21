@@ -56,7 +56,11 @@ def _tracked_tool_call(call: object) -> tuple[str, Mapping[str, object]] | None:
 INSTRUCTIONS = """After implementing changes, distinguish what you implemented from what you verified.
 Use the built-in file tools for edits. If permitted, run relevant checks as standalone
 bash commands after your last edit. Fix known failures before closing when possible.
+Prefer a direct test command and run python -m build separately from installation.
+Compound scripts and printed PASS labels do not establish verification.
 Include known counterexamples and missing checks in open, even if the test suite passed.
+Copy each open item verbatim from your answer in the user's language. Mention pre-existing
+non-blocking warnings in prose only unless they prevent meeting a requirement.
 End your implementation answer with one private JSON line, using only real Evidence IDs
 emitted by the harness on this turn's bash check results (never invent or echo IDs;
 rerun checks invalidated by edits or retries). Example:
@@ -148,6 +152,7 @@ class _SessionEvidence:
         self, event: hp.RustPreAgentTurnHookInput, context: HookContext
     ) -> hp.RustPreAgentTurnHookResult:
         from vibe.app_server._requirement_sources import extract_requirements
+        from vibe.app_server._task_request import task_request
 
         content = list(event.user_content)
         if (
@@ -155,13 +160,26 @@ class _SessionEvidence:
             and context.parent_session_id is None
             and (context.agent is None or context.agent.main)
         ):
-            prompt = "\n".join(
-                block.text
+            blocks = [
+                block
                 for block in content
                 if isinstance(block, hp.RustTextContentBlock)
                 and not (block.meta or {}).get(HOOK_CONTEXT_META_KEY)
+            ]
+            prompt = "\n".join(block.text for block in blocks)
+            for block in blocks:
+                length = (block.meta or {}).get("vibe.userTextLength")
+                if isinstance(length, int):
+                    prompt = (
+                        block.text[:length] if 0 <= length <= len(block.text) else ""
+                    )
+                    break
+            prompt = task_request(prompt)
+            sources = (
+                extract_requirements(prompt, explicit_only=True)
+                if self._trace_requirements
+                else None
             )
-            sources = extract_requirements(prompt) if self._trace_requirements else None
             cwd = _workspace_cwd(context)
             # The provided tool schedules compaction at turn end. Include any
             # checks recorded after the request, but never reuse their IDs.
@@ -328,9 +346,14 @@ class _SessionEvidence:
             # Bash reports nonzero exits as successful tool executions.
             if isinstance(data, dict):
                 code = data.get(
-                    "returncode", data.get("exit_code", data.get("exitCode", 0))
+                    "returncode", data.get("exit_code", data.get("exitCode"))
                 )
-                failed |= code != 0 or bool(data.get("timed_out"))
+                failed |= (
+                    code != 0
+                    or isinstance(code, bool)
+                    or bool(data.get("timed_out"))
+                    or data.get("success") is False
+                )
                 if "stdout" in data:
                     output = str(data.get("stdout", ""))
                 elif "output" in data:
@@ -352,18 +375,20 @@ class _SessionEvidence:
 
         policy = self._turn(context)
         passed = policy.record(call_id, name, arguments, output, failed)
+        check = policy.check_record(call_id) if name == "bash" else None
         if self._packet is not None and not failed:
-            self._packet.record(call_id, name, arguments, data, result.meta, passed)
+            review_args = {"command": check.command} if check else arguments
+            self._packet.record(call_id, name, review_args, data, result.meta, passed)
 
         note: str | None = None
         structured_update: dict[str, object] | None = None
-        if name == "bash" and (rec := policy.check_record(call_id)) is not None:
-            status = "passed" if rec.passed else "failed"
-            note = f"\nEvidence ID: {rec.call_id} ({status}: {rec.command})"
-            if rec.flow:
+        if check is not None:
+            status = "passed" if check.passed else "failed"
+            note = f"\nEvidence ID: {check.call_id} ({status}: {check.command})"
+            if check.flow:
                 note += " Flow test passed."
             if isinstance(data, dict):
-                structured_update = {**data, "evidence_id": rec.call_id}
+                structured_update = {**data, "evidence_id": check.call_id}
         elif (
             name in {"write_file", "edit", "search_replace"}
             and not failed

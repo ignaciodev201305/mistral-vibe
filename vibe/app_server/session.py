@@ -357,6 +357,7 @@ class AppServerSession:  # noqa: PLR0904
         user_display_content: UserDisplayContent | None = None,
         mention_stats: MentionStats | None = None,
         injected: bool = False,
+        user_text_length: int | None = None,
     ) -> AsyncGenerator[AppServerEvent]:
         return self._run_turn(
             "turn/start",
@@ -364,6 +365,7 @@ class AppServerSession:  # noqa: PLR0904
                 session_id=self.session_id,
                 message=_content_blocks(message, images, resources),
                 injected=injected,
+                user_text_length=user_text_length,
                 client_user_message_id=client_message_id,
                 auto_title=auto_title,
                 user_display_content=user_display_content,

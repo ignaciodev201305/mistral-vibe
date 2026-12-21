@@ -56,6 +56,41 @@ def _is_safe_setup_segment(segment: str) -> bool:
             return False
 
 
+_LITERAL_ASSIGNMENT = re.compile(
+    r"""([a-zA-Z_][a-zA-Z_0-9]*)=(?:/[\w./:+-]*|'/[\w ./+:\-]*'|"/[\w ./+:\-]*")"""
+)
+_PATH_REFERENCE = re.compile(r'"\$(?:\{(\w+)\}|(\w+))([\w ./+:\-]*)"')
+
+
+def _runner_line(command: str) -> str:
+    return command.rsplit("\n", 1)[-1].strip()
+
+
+def _script_runner(script: str) -> str | None:
+    """Accept only literal setup followed by one runner, without executing shell code."""
+    lines = [line.strip() for line in script.split("\n") if line.strip()]
+    if not lines or lines[0] != "set -euo pipefail":
+        return None
+    names: set[str] = set()
+    for line in lines[1:-1]:
+        assignment = _LITERAL_ASSIGNMENT.fullmatch(line)
+        if not assignment:
+            return None
+        names.add(assignment[1])
+
+    # Keep references opaque. In particular, don't substitute values into
+    # the command or expose setup values in the evidence annotation.
+    def reference(match: re.Match[str]) -> str:
+        if (match[1] or match[2]) not in names:
+            return match[0]
+        return f'"VARIABLE{match[3]}"'
+
+    runner = lines[-1]
+    if any(char in runner for char in "&<>#()\\"):
+        return None
+    return _PATH_REFERENCE.sub(reference, runner)
+
+
 def normalize_check_tokens(command: str) -> list[str] | None:
     """Return normalized executable tokens for a direct or cd-prefixed check command.
 
@@ -65,6 +100,8 @@ def normalize_check_tokens(command: str) -> list[str] | None:
     executables (`.venv/bin/python`, `./node_modules/.bin/vitest`).
     """
     stripped = command.strip()
+    if "\n" in stripped:
+        stripped = _script_runner(stripped) or ""
     if not stripped or any(ch in stripped for ch in _HARD_SHELL_META):
         return None
     segments = [part.strip() for part in stripped.split("&&")]
@@ -117,11 +154,18 @@ _DIRECT_RUNNERS = frozenset({
 _JS_PKG_MANAGERS = frozenset({"npm", "yarn", "pnpm", "bun"})
 
 
-def _is_check_command(command: str) -> bool:
+def _is_check_command(command: str, output: str, *, failed: bool) -> bool:
     tokens = normalize_check_tokens(command)
     if not tokens:
         return False
     match tokens:
+        case ["python" | "python3", "-m", "build", *_]:
+            # A build proves artifact creation only, never installation or import.
+            return failed or bool(
+                re.search(
+                    r"(?m)^Successfully built [^\n]+(?:\.whl|\.tar\.gz)\s*$", output
+                )
+            )
         case [head, *_] if head in _DIRECT_RUNNERS:
             matched = True
         case ["python" | "python3", "-m", "pytest" | "unittest", *_]:
@@ -146,6 +190,10 @@ def _is_check_command(command: str) -> bool:
         case _:
             matched = False
     return matched
+
+
+def _normalized_text(text: str) -> str:
+    return " ".join(text.casefold().replace("`", "").split()).rstrip(".。")
 
 
 def _negative(output: str) -> bool:
@@ -178,7 +226,7 @@ class _Report(BaseModel):
 
 
 class _TracedReport(_Report):
-    requirements: list[RequirementResult]
+    requirements: list[RequirementResult] = Field(default_factory=list)
 
 
 class _TaskReport(_TracedReport):
@@ -214,10 +262,18 @@ class EvidenceCompletion:
         prompt: str | None = None,
         cwd: str | Path | None = None,
     ) -> None:
-        self._trace = RequirementTrace(requirements) if requirements else None
+        self._trace = (
+            RequirementTrace(requirements) if requirements is not None else None
+        )
         self._cross_component: CrossComponentTracker | None = None
         self._end_to_end = end_to_end
         self._persistent_task_state = persistent_task_state
+        self._planning_items: list[str] = []
+        if persistent_task_state and requirements == {} and prompt:
+            from vibe.app_server._requirement_sources import extract_requirements
+
+            # Inferred items help resume a task but do not require evidence rows.
+            self._planning_items = list(extract_requirements(prompt).values())
         self._report: _TaskReport | None = None
         self._review_risk: str | None = None
         if cross_component or end_to_end:
@@ -286,7 +342,7 @@ class EvidenceCompletion:
             [text for key, text in self._trace.sources.items() if key != "review"]
             if self._trace
             else []
-        )
+        ) or self._planning_items
         decisions = list(report.decisions) if report else []
         files = list(self._edited_files)
         if continuation is not None:
@@ -340,7 +396,9 @@ class EvidenceCompletion:
         if self._failed:
             parts.append(
                 "Failed checks (rerun required): "
-                + ", ".join(f"{cid} ({cmd})" for cmd, cid in self._failed.items())
+                + ", ".join(
+                    f"{cid} ({_runner_line(cmd)})" for cmd, cid in self._failed.items()
+                )
                 + "."
             )
         return " ".join(parts)
@@ -389,7 +447,7 @@ class EvidenceCompletion:
             flow = is_flow_command(command)
             if flow and not failed:
                 failed = not verifies_flow(command, output)
-        if not (_is_check_command(command) or flow):
+        if not (flow or _is_check_command(command, output, failed=failed)):
             return False
         passed = not failed and not _negative(output)
         if self._invariants is not None:
@@ -397,7 +455,10 @@ class EvidenceCompletion:
                 call_id, name, arguments, output, failed=failed, passed_check=passed
             )
         self._checks[call_id] = CheckRecord(
-            call_id=call_id, command=command, passed=passed, flow=flow and passed
+            call_id=call_id,
+            command=_runner_line(command),
+            passed=passed,
+            flow=flow and passed,
         )
         self._invalidated.pop(call_id, None)
         if self._cross_component is not None:
@@ -431,7 +492,7 @@ class EvidenceCompletion:
             report = schema.model_validate_json(line[len(_TAG) : -len(_END)])
         except ValidationError:
             detail = "Invalid evidence JSON or fields."
-            if self._trace is not None:
+            if self._trace is not None and self._trace.sources:
                 detail += (
                     " Include requirements rows for "
                     + ", ".join(self._trace.sources)
@@ -527,7 +588,11 @@ class EvidenceCompletion:
             if impact["multi_component"]:
                 cited = set(report.checks)
                 trace = self._trace
-                if trace is not None and isinstance(report, _TracedReport):
+                if (
+                    trace is not None
+                    and trace.sources
+                    and isinstance(report, _TracedReport)
+                ):
                     cited.intersection_update(
                         check
                         for row in report.requirements
@@ -585,9 +650,14 @@ class EvidenceCompletion:
     def _partial(self, report: _Report, body: str) -> Decision:
         if not report.open:
             return self._problem("missing_issue", "List the pending issues in open.")
-        missing = [item for item in report.open if item not in body]
+        visible = _normalized_text(body)
+        missing: dict[str, str] = {}
+        for item in report.open:
+            key = _normalized_text(item)
+            if key and key not in visible:
+                missing.setdefault(key, item)
         if missing:
-            body += "\n\nUnresolved:\n- " + "\n- ".join(missing)
+            body = body.rstrip() + "\n\n- " + "\n- ".join(missing.values())
         return Decision("replace", body.rstrip(), "partial")
 
     def challenge(self, risk: str, steps: str) -> Decision:
@@ -625,7 +695,7 @@ class EvidenceCompletion:
                     self._retry_reason,
                     detail,
                     *(
-                        f"Failed check {cid} ({cmd})"
+                        f"Failed check {cid} ({_runner_line(cmd)})"
                         for cmd, cid in self._failed.items()
                     ),
                 )

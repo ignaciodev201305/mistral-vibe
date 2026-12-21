@@ -125,7 +125,11 @@ if "--counterexample" in sys.argv:
         events = [
             event
             async for event in session.act(
-                "Implement changes.\n## Acceptance criteria\n- Detect changed content"
+                "<t3_code_instructions>\n- Control reminder\n</t3_code_instructions>\n"
+                "<user_request>\nContext handoff (delta_since_target_last_seen):\n"
+                "## Acceptance criteria\n- Historical criterion\nUser message:\n"
+                "Implement changes.\n## Acceptance criteria\n- Detect changed content\n"
+                "</user_request>"
             )
         ]
         answers = [
@@ -143,6 +147,8 @@ if "--counterexample" in sys.argv:
 
         review_request = backend_contract_mistral_api.calls[3].request.content
         assert b"Detect changed content" in review_request
+        assert b"Historical criterion" not in review_request
+        assert b"Control reminder" not in review_request
         assert b"smoke.py" in review_request
         assert b"def changed" in review_request
         assert not json.loads(review_request).get("tools")

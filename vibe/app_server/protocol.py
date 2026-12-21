@@ -4850,6 +4850,9 @@ class TurnStartParams(ProtocolModel):
     session_id: str
     message: list[ContentBlock]
     injected: bool = False
+    user_text_length: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
     client_user_message_id: str | None = None
     auto_title: str | None = None
     user_display_content: UserDisplayContent | None = None

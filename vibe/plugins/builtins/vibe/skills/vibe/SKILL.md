@@ -174,15 +174,28 @@ shell output until the hooks finish. It applies to local main sessions only.
 Set `VIBE_REQUIREMENT_TRACEABILITY=1` on the same process to include the
 completion checks above and track individual criteria. Both switches default
 to off. For implementation turns, Vibe numbers criteria in English or Spanish
-acceptance sections. Without such a section it looks for lists, then prose.
-Use an explicit acceptance list for predictable coverage. Instructions outside
-that section still apply but are not automatically tracked.
+acceptance sections of the current request. Use an explicit acceptance list
+for predictable coverage. Other instructions still apply. Without an acceptance
+section, completion checks still run and task state can retain planning notes
+from lists or prose without requiring a separate check for each item.
+
+Automatic ACP text and recognized T3 Code handoff history remain available to
+the model but do not supply acceptance criteria. If the current request cannot
+be isolated from a malformed handoff, Vibe skips criterion extraction.
 
 For each criterion the model must link edited files to a distinct output line
 from a passing check, or report what remains unfinished. After an edit or a
 rejected answer, rerun checks before citing them again. Matching output shows
 that the check ran. Whether the check proves the requested behavior still
 depends on test quality. The mapping is scoped to the current local turn.
+
+Run one check per shell call. A script can start with `set -euo pipefail`
+and literal absolute path assignments before a single check. Use double
+quotes around path references, as in `python -m pytest "$repo/tests"`.
+Run `python -m build` separately and keep its artifact summary visible.
+Building a wheel does not establish that it installs or imports correctly.
+Vibe cannot attribute an arbitrary script's final success message to an
+individual check.
 
 Set `VIBE_ADVERSARIAL_REVIEW=1` on the local app server to enable both checks
 above plus one independent review of a verified implementation. This sends a

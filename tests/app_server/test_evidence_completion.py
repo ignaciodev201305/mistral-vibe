@@ -771,3 +771,137 @@ async def test_dotted_client_bash_with_cmd_and_exit_code_records_passing(
     assert structured["evidence_id"] == "client-1"
     rec = session._policy.check_record("client-1")
     assert rec is not None and rec.passed
+
+
+def test_inferred_work_still_requires_checks_but_not_a_trace_row() -> None:
+    completion = EvidenceCompletion(
+        requirements={}, persistent_task_state=True, prompt="Fix the parser"
+    )
+    _record_edit(completion)
+    assert completion.evaluate(_answer("Done", checks=[])).reason == "unverified"
+    _record_bash(completion, "check")
+    assert completion.evaluate(_answer("Done", checks=["check"])).reason == "verified"
+
+
+def test_omitting_all_explicit_criteria_cannot_verify_a_turn() -> None:
+    completion = EvidenceCompletion(requirements={"R1": "Parse empty input"})
+    _record_edit(completion)
+    _record_bash(completion, "check")
+    decision = completion.evaluate(_answer("Done", checks=["check"]))
+    assert decision.action == "retry"
+    assert "R1" in decision.text
+
+
+@pytest.mark.asyncio
+async def test_strict_shell_check_gets_an_id_without_exposing_setup(
+    tmp_path: Path,
+) -> None:
+    session = _SessionEvidence(trace_requirements=True, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="shell"
+    )
+    command = (
+        "set -euo pipefail\nrepo='/tmp/Música/demo project'\n"
+        'PYTHONPATH="$repo" python -m pytest -q "$repo/tests"'
+    )
+    result = await session.record(
+        hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(
+                action_id="action",
+                call_id="suite",
+                call=hp.RustRuntimeBuiltinToolCall(
+                    name="file_system.bash", arguments={"command": command}
+                ),
+            ),
+            tool_result=hp.RustToolSuccessResult(
+                structured_content={
+                    "stdout": "110 passed, 18 warnings, 24 subtests passed in 9.47s",
+                    "returncode": 0,
+                }
+            ),
+        ),
+        context,
+    )
+    assert result.output is not None and result.output.tool_result is not None
+    tool = result.output.tool_result
+    assert isinstance(tool.structured_content, dict)
+    assert tool.structured_content["evidence_id"] == "suite"
+    assert "Evidence ID: suite (passed:" in str(tool.content)
+    assert "demo project" not in str(tool.content)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'set -euo pipefail\nrepo="/tmp/test"\npytest "$unknown/tests"',
+        'set -euo pipefail\nflags="--help"\npytest "$flags"',
+        'set -euo pipefail\npython -m build\nprintf "PASS"',
+        'set -euo pipefail\npython -m build\npython - <<PY\nprint("PASS")\nPY',
+        "python -m build",
+    ],
+)
+def test_an_unattributed_pass_label_is_not_build_or_test_evidence(command: str) -> None:
+    policy = EvidenceCompletion()
+    policy.record(
+        "check", "bash", {"command": command}, "PASS: isolated install", False
+    )
+    assert policy.check_record("check") is None
+
+
+def test_partial_preserves_new_gaps_once_without_an_english_heading() -> None:
+    policy = EvidenceCompletion()
+    _record_edit(policy)
+    body = "Queda revisar `project.license`."
+    decision = policy.evaluate(
+        _answer(
+            body,
+            status="partial",
+            checks=[],
+            open_issues=[
+                "Queda revisar project.license",
+                "Falta probar la instalación.",
+                "Falta probar la instalación",
+            ],
+        )
+    )
+    assert decision.text == body + "\n\n- Falta probar la instalación."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [
+        ({"returncode": 0}, "passed"),
+        ({}, "failed"),
+        ({"returncode": 1}, "failed"),
+        ({"exit_code": 0, "timed_out": True}, "failed"),
+        ({"exitCode": 0, "success": False}, "failed"),
+    ],
+)
+async def test_build_summary_needs_a_successful_exit(
+    tmp_path: Path, outcome: dict[str, object], status: str
+) -> None:
+    hooks = _SessionEvidence(trace_requirements=False, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="build"
+    )
+    result = await hooks.record(
+        hp.RustPostToolCallHookInput(
+            tool_call=hp.RustHookToolCall(
+                action_id="action",
+                call_id="build",
+                call=hp.RustRuntimeBuiltinToolCall(
+                    name="file_system.bash", arguments={"command": "python -m build"}
+                ),
+            ),
+            tool_result=hp.RustToolSuccessResult.model_validate({
+                "structured_content": {
+                    "stdout": "Successfully built demo-1.tar.gz and demo-1-py3-none-any.whl",
+                    **outcome,
+                }
+            }),
+        ),
+        context,
+    )
+    assert result.output is not None and result.output.tool_result is not None
+    assert f"Evidence ID: build ({status}:" in str(result.output.tool_result.content)

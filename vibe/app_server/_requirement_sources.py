@@ -37,8 +37,8 @@ _MAX_FALLBACK_ITEMS = 8
 _Heading = tuple[int, int, str]
 
 
-def extract_requirements(prompt: str) -> dict[str, str]:
-    lines = _visible_lines(prompt)
+def extract_requirements(prompt: str, *, explicit_only: bool = False) -> dict[str, str]:
+    lines = visible_lines(prompt)
     headings, skipped = _headings(lines)
     sections: list[list[str]] = []
     for pos, (index, _level, text) in enumerate(headings):
@@ -48,7 +48,7 @@ def extract_requirements(prompt: str) -> dict[str, str]:
     items: list[str] = []
     for section in sections:
         items.extend(_list_items(section) or _prose_sentences(section))
-    if not items:
+    if not items and not explicit_only:
         items = _fallback_items(lines, headings, skipped)
     return {f"R{position + 1}": item for position, item in enumerate(items)}
 
@@ -68,7 +68,7 @@ def _fallback_items(
     return resolved[:_MAX_FALLBACK_ITEMS]
 
 
-def _visible_lines(prompt: str) -> list[str]:
+def visible_lines(prompt: str) -> list[str]:
     visible: list[str] = []
     fence: str | None = None
     for line in prompt.splitlines():

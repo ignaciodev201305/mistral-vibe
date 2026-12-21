@@ -161,3 +161,11 @@ def test_fallback_caps_long_specs_without_acceptance_heading() -> None:
     extracted = extract_requirements(prompt)
     assert len(extracted) == 8
     assert list(extracted) == [f"R{i}" for i in range(1, 9)]
+
+
+def test_explicit_criteria_are_not_limited_by_the_planning_fallback() -> None:
+    items = "\n".join(f"- Criterion {n}" for n in range(1, 11))
+    assert extract_requirements(items, explicit_only=True) == {}
+    assert extract_requirements(
+        f"## Acceptance criteria\n{items}", explicit_only=True
+    ) == {f"R{n}": f"Criterion {n}" for n in range(1, 11)}

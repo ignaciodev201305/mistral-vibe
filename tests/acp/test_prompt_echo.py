@@ -142,3 +142,21 @@ async def test_vscode_extension_gets_its_prompt_echoed_to_acknowledge_it(
     assert _echoed_prompts(client) == [text]
     if text == "hello":
         assert _user_chunks(client)[-1].message_id == QUEUED_MESSAGE_ID
+
+
+@pytest.mark.asyncio
+async def test_automatic_context_is_sent_after_the_user_text() -> None:
+    agent, _ = _agent("zed")
+    await agent.prompt(
+        "session",
+        [
+            AcpTextContentBlock(
+                type="text", text="Previous criteria", field_meta={"automatic": True}
+            ),
+            AcpTextContentBlock(type="text", text="Escribe"),
+            AcpTextContentBlock(type="text", text="una guía"),
+        ],
+    )
+    call = cast(MagicMock, agent.sessions["session"].app_server.act).call_args
+    assert call.args[0] == "Escribe\n\nuna guía\n\nPrevious criteria"
+    assert call.kwargs["user_text_length"] == len("Escribe\n\nuna guía")

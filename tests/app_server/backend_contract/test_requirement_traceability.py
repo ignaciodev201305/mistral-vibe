@@ -149,3 +149,58 @@ async def test_requirement_traceability_retries_missing_requirement_until_new_ev
         assert backend_contract_mistral_api.call_count == 6
     finally:
         await connection.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_only_current_acceptance_criteria_reach_verification(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VIBE_REQUIREMENT_TRACEABILITY", "1")
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("OK")
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(tmp_path)),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    history = "## Acceptance criteria\n- Historical criterion"
+    try:
+        session = await connection.host.open_session()
+        for criteria in ("", "\n## Acceptance criteria\n- First item\n- Second item"):
+            current = "Write the guide.\n- React concepts" + criteria
+            combined = (
+                "<t3_code_instructions>\n- Coordinate tools\n</t3_code_instructions>\n"
+                "<user_request>\nContext handoff (full_thread_summary):\n"
+                f"{history}\nUser message:\n{current}\n</user_request>\n"
+                "<runtime_info>session</runtime_info>\n<workspace_folders>\n/work\n</workspace_folders>"
+            )
+            for text, length in (
+                (current, None),
+                (current + "\n\n" + history, len(current)),
+                (combined, None),
+            ):
+                _ = [
+                    event async for event in session.act(text, user_text_length=length)
+                ]
+                request = json.loads(
+                    backend_contract_mistral_api.calls[-1].request.content
+                )
+                message = json.dumps(request["messages"][-1]["content"])
+                assert "Write the guide." in message
+                if length is not None or text == combined:
+                    assert "Historical criterion" in message
+                assert "R1: Historical criterion" not in message
+                assert "R3:" not in message
+                if criteria:
+                    assert "R1: First item" in message
+                    assert "R2: Second item" in message
+                else:
+                    assert "R1:" not in message
+    finally:
+        await connection.host.close()

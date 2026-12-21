@@ -23219,6 +23219,18 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 params, claimed_entry_id=entry_id if newly_claimed else None
             )
 
+    async def _client_turn_meta(
+        self, starter: str | None, user_text_length: int | None
+    ) -> JsonObject | None:
+        meta: JsonObject = {}
+        if starter is not None:
+            meta.update(
+                await self._sender_meta(SessionMessageSender(session_id=starter))
+            )
+        if user_text_length is not None:
+            meta["vibe.userTextLength"] = user_text_length
+        return meta or None
+
     async def _start_client_turn(
         self,
         params: TurnStartParams,
@@ -23244,10 +23256,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             # The task is the starter's, whichever of `spawned_by`/`started_by`
             # names it: the role a message it sent would get.
             starter = self.starter_session_id if handed_task else None
-            content_meta: JsonObject | None = (
-                await self._sender_meta(SessionMessageSender(session_id=starter))
-                if starter is not None
-                else None
+            content_meta = await self._client_turn_meta(
+                starter, params.user_text_length
             )
             with self._claim_starting_title() as starting_title:
                 if starting_title is not None:

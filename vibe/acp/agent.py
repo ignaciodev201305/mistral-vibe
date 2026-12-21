@@ -1356,6 +1356,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 start_turn = partial(
                     session.app_server.act,
                     turn_input.text,
+                    user_text_length=(
+                        content.user_text_length
+                        if turn_input.text == content.text
+                        or content.user_text_length is None
+                        else 0
+                    ),
                     client_message_id=turn_input.client_message_id,
                     auto_title=turn_input.auto_title,
                     images=turn_input.images,

@@ -36,6 +36,7 @@ class ProjectedPrompt:
     images: list[ImageAttachment]
     resources: list[UserResource]
     title_content: list[AppServerContentBlock]
+    user_text_length: int | None = None
 
 
 def project_prompt(blocks: Sequence[AcpContentBlock]) -> ProjectedPrompt:
@@ -49,10 +50,13 @@ def project_prompt(blocks: Sequence[AcpContentBlock]) -> ProjectedPrompt:
     resources: list[UserResource] = []
     title_content: list[AppServerContentBlock] = []
 
+    user_text_length = None
     for block in ordered:
         include_in_title = block not in automatic
         match block:
             case TextContentBlock():
+                if not include_in_title and user_text_length is None:
+                    user_text_length = len("\n\n".join(text))
                 text.append(block.text)
                 if include_in_title:
                     title_content.append(AppServerTextContentBlock(text=block.text))
@@ -89,6 +93,7 @@ def project_prompt(blocks: Sequence[AcpContentBlock]) -> ProjectedPrompt:
         images=extract_image_attachments(ordered),
         resources=resources,
         title_content=title_content,
+        user_text_length=user_text_length,
     )
 
 
