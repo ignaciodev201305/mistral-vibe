@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from typing import TYPE_CHECKING
 
 from mistralai.vibe.harness._tool_result_text import structured_content_text
@@ -23,6 +24,7 @@ from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
     from vibe.app_server._evidence_completion import Decision
+    from vibe.app_server._public_prose import ProseGate
     from vibe.app_server._review_packet import ReviewPacket
     from vibe.app_server._task_state import TaskState
 
@@ -123,6 +125,7 @@ class _SessionEvidence:
         self._invariant_driven = invariant_driven
         self._end_to_end = end_to_end
         self._persistent_task_state = persistent_task_state
+        self._prose: ProseGate | None = None
         self._packet: ReviewPacket | None = None
         self._continuation: TaskState | None = None
         self._key: tuple[str, str | None] | None = None
@@ -136,6 +139,7 @@ class _SessionEvidence:
     def _turn(self, context: HookContext) -> EvidenceCompletion:
         key = (context.session_id, context.turn_id)
         if self._key != key:
+            self._prose = None
             self._continuation = None
             self._packet = None
             self._key = key
@@ -147,6 +151,19 @@ class _SessionEvidence:
                 cwd=_workspace_cwd(context),
             )
         return self._policy
+
+    async def _start_prose(self, cwd: str, prompt: str, notes: list[str]) -> None:
+        self._prose = None
+        if os.getenv("VIBE_PUBLIC_PROSE") in {"observe", "enforce"}:
+            from vibe.app_server._public_prose import ProseGate
+
+            self._prose = await asyncio.to_thread(ProseGate.start, cwd, prompt)
+            if self._prose and self._prose.mode == "enforce":
+                notes.append(
+                    "A local Spanish residue check covers Markdown, GitHub YAML, docs/examples TXT and selected Python CLI help on "
+                    f"{self._prose.target}. Check other requested surfaces separately. "
+                    "Do not change technical literals or edit beyond the original scope."
+                )
 
     async def start(
         self, event: hp.RustPreAgentTurnHookInput, context: HookContext
@@ -188,6 +205,7 @@ class _SessionEvidence:
             )
             self._compaction_requested = False
             notes: list[str] = []
+            await self._start_prose(cwd, prompt, notes)
             self._continuation = None
             if (
                 self._persistent_task_state
@@ -430,13 +448,28 @@ class _SessionEvidence:
         )
         policy = self._turn(context)
         decision = policy.evaluate(text)
+        coverage = None
+        if (
+            self._prose
+            and self._prose.mode == "enforce"
+            and self._packet
+            and decision.reason == "verified"
+        ):
+            preliminary = await asyncio.to_thread(self._prose.check)
+            if preliminary.issues:
+                decision = self._prose.apply(decision, preliminary)
+            else:
+                coverage = preliminary.summary()
         if self._packet is not None and decision.reason == "verified":
             from vibe.app_server._adversarial_review import Challenge, review_packet
             from vibe.app_server._evidence_completion import Decision
 
             packet, self._packet = self._packet, None
             verdict = await review_packet(
-                packet.render(flow_checks=decision.flow_checks), context
+                packet.render(
+                    flow_checks=decision.flow_checks, prose_coverage=coverage
+                ),
+                context,
             )
             if isinstance(verdict, Challenge):
                 decision = policy.challenge(verdict.risk, verdict.steps)
@@ -447,6 +480,20 @@ class _SessionEvidence:
                     + decision.text,
                     "unavailable",
                 )
+        if (
+            self._prose
+            and decision.action != "retry"
+            and not decision.reason.startswith("prose_")
+        ):
+            result = await asyncio.to_thread(self._prose.check)
+            logger.info(
+                "Public prose mode=%s target=%s scanned=%s issues=%s",
+                self._prose.mode,
+                self._prose.target,
+                result.scanned,
+                len(result.issues),
+            )
+            decision = self._prose.apply(decision, result)
         await self._checkpoint(context, decision)
         if decision.action == "accept":
             return _accept()

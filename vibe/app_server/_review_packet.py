@@ -182,7 +182,9 @@ class ReviewPacket:
             case _:
                 return
 
-    def render(self, *, flow_checks: tuple[str, ...] = ()) -> str:
+    def render(
+        self, *, flow_checks: tuple[str, ...] = (), prose_coverage: str | None = None
+    ) -> str:
         omissions = list(self._omitted)
 
         def recent(
@@ -208,6 +210,8 @@ class ReviewPacket:
         }
         if self._cross_component is not None:
             payload["cross_component"] = self._cross_component.summary()
+        if prose_coverage is not None:
+            payload["public_prose_audit"] = prose_coverage[:400]
         if flow_checks:
             payload["flow_checks"] = [
                 self._call_id(cid) for cid in flow_checks[:_MAX_CHECKS]
