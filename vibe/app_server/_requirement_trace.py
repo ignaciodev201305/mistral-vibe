@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
 REQUIREMENTS_BINDING_ID = "builtin:requirement_sources"
+
+_SUITE_TOTAL = re.compile(
+    r"^=*[ \t]*(?:(?:test files|tests|suites|test suites)\s*:?\s*)?"
+    r"\d+\s+passed\b|^test result: ok\. \d+ passed\b",
+    re.IGNORECASE,
+)
+_ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class RequirementResult(BaseModel):
@@ -83,6 +91,12 @@ class RequirementTrace:
                 self.supports(check, row.evidence) for check in row.checks
             ):
                 issues.append(f"{row.id}: quote a line from a current passing check.")
+            elif row.id.startswith("P") and _SUITE_TOTAL.match(
+                _ANSI_COLOR.sub("", row.evidence)
+            ):
+                issues.append(
+                    f"{row.id}: quote a named plan result instead of a suite total."
+                )
             elif row.id == "review" and hash(row.evidence) in self._prior_lines:
                 issues.append(
                     "The review needs a new result specific to the counterexample."
@@ -91,7 +105,11 @@ class RequirementTrace:
                 issues.append(f"{row.id}: supply a distinct result for this criterion.")
             quotes.add(row.evidence)
         issues.extend(
-            f"Missing {key}: {text}"
+            (
+                f"Missing plan criterion {key}."
+                if key.startswith("P")
+                else f"Missing {key}: {text}"
+            )
             for key, text in self.sources.items()
             if key not in seen
         )

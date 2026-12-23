@@ -80,6 +80,7 @@ async def test_task_context_survives_reopening_without_reauthorizing_checks(
             ),
             tool("old_check", "bash", command="python smoke.py"),
             backend_contract_mistral_response(answer),
+            backend_contract_mistral_response('{"verdict":"clear"}'),
             backend_contract_mistral_response("A follow-up."),
             backend_contract_mistral_response(answer),
             backend_contract_mistral_response("No edits."),
@@ -111,7 +112,7 @@ async def test_task_context_survives_reopening_without_reauthorizing_checks(
     try:
         resumed = await second.host.resume_session(sid)
         _ = [event async for event in resumed.act("What remains?")]
-        request = backend_contract_mistral_api.calls[3].request.content
+        request = backend_contract_mistral_api.calls[4].request.content
         assert b"Historical task state" in request
         assert b"Keep the old format" in request
         assert json.loads(snapshot.read_text()) == saved
@@ -124,8 +125,127 @@ async def test_task_context_survives_reopening_without_reauthorizing_checks(
         _ = [event async for event in resumed.act("Continue")]
         assert (
             b"Unknown check old_check"
-            in backend_contract_mistral_api.calls[5].request.content
+            in backend_contract_mistral_api.calls[6].request.content
         )
         assert json.loads(snapshot.read_text()) == saved
     finally:
         await second.host.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["challenge", "invalid", "clear"])
+async def test_partial_plan_review_after_retry_preserves_gaps_and_hides_success_claims(
+    backend_contract_persistent_config: None,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str,
+) -> None:
+    def tool(cid: str, name: str, **args: str) -> httpx.Response:
+        return backend_contract_mistral_response(
+            "",
+            tool_calls=[
+                {
+                    "id": cid,
+                    "index": 0,
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+            ],
+        )
+
+    monkeypatch.setenv("VIBE_PERSISTENT_TASK_STATE", "1")
+    monkeypatch.setenv("VIBE_OUTPUT_LIMIT_RETRIES", "0")
+    (tmp_path / "plan.md").write_text(
+        "# Pruebas\nPrivate narrative.\n"
+        "| Caso simulado | Resultado comprobable |\n| --- | --- |\n"
+        "| Blocked read | Respect timeout |\n"
+    )
+    report = {
+        "status": "partial",
+        "checks": [],
+        "open": ["No Evidence IDs. Work itself is complete: three commits."],
+        "requirements": [
+            {
+                "id": "P1",
+                "files": ["smoke.py"],
+                "checks": [],
+                "evidence": "",
+                "pending": ["No timeout test"],
+            }
+        ],
+    }
+    review = {
+        "challenge": '{"verdict":"challenge","risk":"Unbounded wait","steps":"Block the read"}',
+        "invalid": "bad response",
+        "clear": '{"verdict":"clear"}',
+    }[verdict]
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            tool("plan", "read_file", path=str(tmp_path / "plan.md")),
+            tool("edit", "write_file", path="smoke.py", content="print('ok')\n"),
+            tool("piped", "bash", command="python smoke.py | tail -1"),
+            backend_contract_mistral_response("Everything is complete."),
+            backend_contract_mistral_response(
+                "Work itself is complete.\n<vibe-evidence>"
+                + json.dumps(report)
+                + "</vibe-evidence>"
+            ),
+            backend_contract_mistral_response(review),
+        ]
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(
+            cwd=str(tmp_path),
+            enabled_tools=["read_file", "write_file", "bash"],
+            auto_approve=True,
+        ),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+        events = [
+            event
+            async for event in session.act(
+                "Implement all three phases of plan.md (local file, read it first)"
+            )
+        ]
+        calls = backend_contract_mistral_api.calls
+        assert len(calls) == 6
+        assert b"P1" in calls[1].request.content
+        assert b"No evidence recorded" in calls[3].request.content
+        assert b"Evidence ID: piped" not in calls[3].request.content
+        assert b"Missing final evidence line" in calls[4].request.content
+        review_request = calls[5].request.content
+        assert b"plan_criteria" in review_request
+        assert b"Respect timeout" in review_request
+        assert b"Private narrative" not in review_request
+        assert b"Work itself" not in review_request
+        assert not json.loads(review_request).get("tools")
+        answers = [
+            entry.text
+            for entry in session.history
+            if isinstance(entry, PublicMessageEntry) and entry.role == "assistant"
+        ]
+        assert len(answers) == 1
+        assert "Partial result" in answers[0]
+        assert "Work itself" not in str(events)
+        assert "<vibe-evidence>" not in str(events)
+        snapshot = (
+            tmp_path / "sessions" / "unified" / session.session_id / "task-state.json"
+        )
+        saved = json.loads(snapshot.read_text())
+        assert saved["status"] == "partial"
+        assert saved["checks"] == []
+        assert saved["requirements"] == ["Blocked read — Respect timeout"]
+        for view in (answers[0], str(saved["pending"])):
+            assert "Work itself" not in view
+            assert "No Evidence IDs" in view
+            assert "P1: No timeout test" in view
+            assert ("Unbounded wait" in view) == (verdict == "challenge")
+            assert ("Independent review unavailable" in view) == (verdict == "invalid")
+    finally:
+        await connection.host.close()

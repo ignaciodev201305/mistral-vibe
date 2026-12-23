@@ -317,3 +317,26 @@ def test_end_to_end_requires_a_quote_from_the_cited_flow() -> None:
     row = _row("R1", files=files, checks=checks, evidence="unrelated unit result")
     decision = policy.evaluate(_answer("Done", requirements=[row], checks=checks))
     assert decision.reason == "end_to_end"
+
+
+@pytest.mark.parametrize(
+    "line", ["Tests  337 passed (337)", "337 passed in 1s", "blocked read PASSED"]
+)
+def test_plan_rows_require_distinct_behavior_evidence_alongside_user_rows(
+    line: str,
+) -> None:
+    policy = EvidenceCompletion(
+        requirements={"R1": "Save"}, prompt="Implement docs/plan.md", cwd="/repo"
+    )
+    assert policy.bind_plan(["Respect timeouts"]) == {"P1": "Respect timeouts"}
+    assert not policy.bind_plan(["Replace criteria"])
+    policy.record("edit", "write_file", {"path": "a.py"}, "", False)
+    policy.record("check", "bash", {"command": "pytest"}, f"save PASSED\n{line}", False)
+    rows = [
+        _row("R1", files=["a.py"], checks=["check"], evidence="save PASSED"),
+        _row("P1", files=["a.py"], checks=["check"], evidence=line),
+    ]
+    decision = policy.evaluate(_answer("Done", requirements=rows, checks=["check"]))
+    assert decision.reason == (
+        "verified" if line == "blocked read PASSED" else "requirements"
+    )

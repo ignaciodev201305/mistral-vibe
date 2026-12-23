@@ -905,3 +905,133 @@ async def test_build_summary_needs_a_successful_exit(
     )
     assert result.output is not None and result.output.tool_result is not None
     assert f"Evidence ID: build ({status}:" in str(result.output.tool_result.content)
+
+
+@pytest.mark.parametrize(
+    "claim", ["Work itself is complete", "**Trabajo completo**", "Done", "Todo listo"]
+)
+def test_contradictory_partial_after_retry_keeps_gaps_not_success(claim: str) -> None:
+    policy = EvidenceCompletion(requirements={}, persistent_task_state=True)
+    _record_edit(policy)
+    assert policy.evaluate("Missing the private line").action == "retry"
+    decision = policy.evaluate(
+        _answer(
+            f"{claim}.",
+            status="partial",
+            checks=[],
+            open_issues=[f"Falta verificar el límite. {claim}."],
+        )
+    )
+    assert decision.reason == "partial"
+    assert "Partial result" in decision.text
+    assert "example.py" in decision.text
+    assert "Falta verificar el límite." in decision.text
+    assert claim not in decision.text
+    snapshot = policy.task_snapshot("s", "t", "/repo", decision)
+    assert snapshot is not None and snapshot.status == "partial"
+    assert snapshot.pending == ["Falta verificar el límite."]
+
+
+def test_failed_tsc_requires_success_even_when_redirect_changes() -> None:
+    policy = EvidenceCompletion()
+    _record_edit(policy)
+    _record_bash(policy, "bad", command="npx tsc --noEmit 2>&1", failed=True)
+    _record_bash(policy, "suite", command="npx vitest run")
+    assert policy.evaluate(_answer("Done.", checks=["suite"])).reason == "failed"
+    _record_bash(policy, "fixed", command="npx tsc --noEmit")
+    assert policy.evaluate(_answer("Done.", checks=["fixed"])).reason == "verified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"offset": 2},
+        {"was_truncated": True},
+        {"next_offset": 4},
+        {"path": "other.md"},
+        {"content": "x" * 130_000},
+    ],
+)
+async def test_only_a_complete_matching_read_can_bind_a_plan(
+    tmp_path: Path, changes: dict[str, object]
+) -> None:
+    hooks = _SessionEvidence(trace_requirements=True, adversarial_review=False)
+    context = HookContext(
+        config=LocalRuntimeAdapterConfig.at(cwd=tmp_path), messages=(), turn_id="t"
+    )
+    await hooks.start(
+        hp.RustPreAgentTurnHookInput(
+            user_content=[hp.RustTextContentBlock(text="Implement docs/plan.md")]
+        ),
+        context,
+    )
+
+    def read(**updates: object) -> str:
+        data = {
+            "path": "docs/plan.md",
+            "content": "## Tests\n- Correct result",
+            "offset": 0,
+            "was_truncated": False,
+            **updates,
+        }
+        return hooks._record_tool(
+            context,
+            "read",
+            "read_file",
+            {"path": "docs/plan.md"},
+            hp.RustToolSuccessResult.model_validate({"structured_content": data}),
+        ).model_dump_json()
+
+    assert "P1" not in read(**changes)
+    _record_edit(hooks._policy)
+    _record_bash(hooks._policy, "check")
+    assert hooks._policy.evaluate(_answer("Done", checks=["check"])).reason == "plan"
+    assert "P1" in read()
+    assert "P1" not in read(content="# Replaced")
+    _record_bash(hooks._policy, "new")
+    decision = hooks._policy.evaluate(_answer("Done", checks=["new"]))
+    assert decision.reason == "exhausted"
+    assert "Missing plan criterion P1" in decision.text
+
+
+def test_partial_keeps_the_blocker_after_a_contradictory_claim() -> None:
+    policy = EvidenceCompletion()
+    _record_edit(policy)
+    decision = policy.evaluate(
+        _answer(
+            "✅ Todo listo, pero falta probar el vencimiento.",
+            status="partial",
+            checks=[],
+            open_issues=["Todo listo, pero falta probar el vencimiento."],
+        )
+    )
+    assert "falta probar el vencimiento" in decision.text
+    assert "Todo listo" not in decision.text
+
+
+def test_missing_plan_rows_after_correction_do_not_replace_original_blocker() -> None:
+    policy = EvidenceCompletion(
+        requirements={},
+        persistent_task_state=True,
+        prompt="Implement docs/plan.md",
+        cwd="/repo",
+    )
+    policy.bind_plan(["Blocked read", "Recover input"])
+    _record_edit(policy)
+    assert policy.evaluate("Draft").action == "retry"
+    decision = policy.evaluate(
+        _answer(
+            "Finished.",
+            status="partial",
+            checks=[],
+            open_issues=["No Evidence IDs. Work itself is complete."],
+        )
+    )
+    state = policy.task_snapshot("s", "t", "/repo", decision)
+    assert state and state.status == decision.reason == "partial"
+    assert len(state.pending) == 3
+    assert all(item in decision.text for item in state.pending)
+    assert "No Evidence IDs." in state.pending
+    assert "P1:" in decision.text and "P2:" in decision.text
+    assert "Work itself" not in decision.text

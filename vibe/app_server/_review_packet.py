@@ -109,7 +109,7 @@ def _check_output(data: object) -> str:
 class ReviewPacket:
     """Collect successful tool results into a bounded review JSON payload.
 
-    Only the original request, the file changes implied by edit tool calls
+    Only the original request, criteria from a referenced plan, the file changes implied by edit tool calls
     and runtime meta annotations, and validated passing bash checks are
     kept. Assistant prose is never accepted, and nothing is read from disk.
     """
@@ -128,6 +128,7 @@ class ReviewPacket:
         )
         self._changes: list[dict[str, object]] = []
         self._checks: list[dict[str, object]] = []
+        self._criteria: dict[str, str] = {}
         self._omitted: list[str] = []
         self._cross_component: CrossComponentTracker | None = None
         if cross_component:
@@ -143,6 +144,26 @@ class ReviewPacket:
             self._omitted.append(
                 f"request truncated to {_MAX_REQUEST_CHARS} characters"
             )
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self._changes)
+
+    def invalidate_checks(self) -> None:
+        self._checks.clear()
+        if self._cross_component is not None:
+            self._cross_component.invalidate()
+        if self._invariants is not None:
+            self._invariants.invalidate()
+
+    def add_plan(self, criteria: Mapping[str, str]) -> None:
+        remaining = _MAX_REQUEST_CHARS
+        for key, item in criteria.items():
+            remaining -= len(item) + len(key)
+            if remaining < 0:
+                self._omit("Plan criteria omitted to fit review budget")
+                break
+            self._criteria[key] = item
 
     def record(
         self,
@@ -183,7 +204,11 @@ class ReviewPacket:
                 return
 
     def render(
-        self, *, flow_checks: tuple[str, ...] = (), prose_coverage: str | None = None
+        self,
+        *,
+        flow_checks: tuple[str, ...] = (),
+        prose_coverage: str | None = None,
+        partial: bool = False,
     ) -> str:
         omissions = list(self._omitted)
 
@@ -208,6 +233,10 @@ class ReviewPacket:
             "checks": recent(self._checks, 12000),
             "omitted": omissions,
         }
+        if partial:
+            payload["status"] = "partial"
+        if self._criteria:
+            payload["plan_criteria"] = self._criteria
         if self._cross_component is not None:
             payload["cross_component"] = self._cross_component.summary()
         if prose_coverage is not None:
