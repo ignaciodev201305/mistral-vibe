@@ -91,6 +91,12 @@ class RequirementTrace:
                 self.supports(check, row.evidence) for check in row.checks
             ):
                 issues.append(f"{row.id}: quote a line from a current passing check.")
+            elif re.search(
+                r"^(?:running \d+ tests?\b|collected \d+ items?\b)|\b(?:SKIPPED|IGNORED|XFAIL|XFAILED|TODO)\b",
+                _ANSI_COLOR.sub("", row.evidence),
+                re.I,
+            ):
+                issues.append(f"{row.id}: cite an executed result.")
             elif row.id.startswith("P") and _SUITE_TOTAL.match(
                 _ANSI_COLOR.sub("", row.evidence)
             ):

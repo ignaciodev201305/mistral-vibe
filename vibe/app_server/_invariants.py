@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 import re
 from typing import Literal, TypedDict
 import unicodedata
 
+from vibe.app_server._check_observation import CheckKind, CheckObservation
 from vibe.app_server._cross_component import (
     classify_component,
     is_test_path,
@@ -33,6 +34,7 @@ class Invariant:
     keywords: frozenset[str]
     match_terms: frozenset[str]
     components: frozenset[str]
+    conditions: tuple[frozenset[str], ...] = ()
 
 
 _EDIT_TOOLS = frozenset({"write_file", "edit", "search_replace"})
@@ -86,7 +88,17 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             r"\b(?:atomic|atomicity|atomicidad|atomic[oa]s?|all[- ]or[- ]nothing|"
             r"todo o nada|rollback|transaccional\w*|transactional)\b"
         ),
-        frozenset({"atom", "rollback", "transact", "transacc"}),
+        frozenset({
+            "atomic",
+            "rollback",
+            "transact",
+            "transacc",
+            "rolls_back",
+            "roll_back",
+            "all_or_nothing",
+            "todo_o_nada",
+            "reversion",
+        }),
     ),
     (
         "isolation",
@@ -111,7 +123,7 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             r"\b(?:idempoten\w*|retry[- ]?safe|safe to retry|reintento seguro|"
             r"sin duplicar|no duplicate\w*|without duplicating)\b"
         ),
-        frozenset({"idempoten", "duplicat", "duplicar", "retry_safe"}),
+        frozenset({"idempoten", "duplicat", "duplicar", "retry_safe", "safe_to_retry"}),
     ),
     (
         "concurrency",
@@ -316,13 +328,6 @@ _STOPWORDS = frozenset({
     "change",
     "behavior",
 })
-
-_TEST_RUNNER_RE = re.compile(
-    r"^(?:uv run |poetry run )?(?:"
-    r"(?:python3? -m )?(?:pytest|unittest)|cargo test|go test|"
-    r"(?:npm|yarn|pnpm|bun) (?:run )?test|make test|dotnet test|ctest|"
-    r"python3? (?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py)(?:\s|$)"
-)
 
 _GENERIC_VIOLATION_RE = re.compile(
     r"\b(?:invariant(?:s)?[ _-]*(?:violat(?:ed|ion)|fail(?:ed|ure)?|broken)|"
@@ -545,6 +550,11 @@ def extract_invariants(prompt: str) -> dict[str, Invariant]:
             category=category,
             keywords=keywords,
             match_terms=match_terms,
+            conditions=tuple(
+                terms
+                for _, pattern, terms in _CATEGORY_PATTERNS
+                if terms and pattern.search(folded)
+            ),
             components=components,
         )
     return result
@@ -555,7 +565,7 @@ def format_invariants_instructions(invariants: Mapping[str, Invariant]) -> str:
         return ""
     lines = [
         "Preserve these invariants while editing. Verify relevant invariants with "
-        "passing test checks after the last edit (referencing the invariant ID or "
+        "verbose named passing tests after the last edit (referencing the invariant ID or "
         "covering its behavior), or report partial with any unverified or violated invariant:"
     ]
     for inv in invariants.values():
@@ -619,7 +629,7 @@ class InvariantTracker:
         self._edited_components: set[str] = set()
         self._edited_tokens: set[str] = set()
         self._has_production_edit = False
-        self._check_coverage: dict[str, set[str]] = {}
+        self._check_coverage: dict[str, dict[str, set[int]]] = {}
         self._violated: dict[str, str] = {}
 
     @property
@@ -635,6 +645,7 @@ class InvariantTracker:
         *,
         failed: bool,
         passed_check: bool,
+        observation: CheckObservation | None = None,
     ) -> None:
         if not self.invariants:
             return
@@ -645,16 +656,27 @@ class InvariantTracker:
             return
         if tool != "bash":
             return
-        command = arguments.get("command")
-        cmd_text = command.strip() if isinstance(command, str) else ""
-        sample = output[:_MAX_OUTPUT_SAMPLE]
-        combined = f"{cmd_text}\n{sample}" if sample else cmd_text
-        folded = _fold(combined)
-        self._scan_output_violations(call_id, combined, folded, passed_check)
-        if not passed_check or not _TEST_RUNNER_RE.match(cmd_text):
+        command = arguments.get("command", arguments.get("cmd"))
+        if observation is None and isinstance(command, str):
+            observation = CheckObservation.from_output(command, output)
+        if observation is None:
             return
-        explicit_violations = self._explicit_violation_ids(combined, folded)
-        covered = self._covered_by_check(combined, folded) - explicit_violations
+        sample = output[:_MAX_OUTPUT_SAMPLE]
+        folded = _fold(sample)
+        self._scan_output_violations(call_id, sample, folded, passed_check)
+        if not passed_check or not observation.behavioral:
+            return
+        lines = observation.results.passed
+        if observation.kind == CheckKind.SCRIPT:
+            lines = tuple(
+                line
+                for line in sample.splitlines()
+                if re.search(r"\b(?:ok|passed|verified|[a-z0-9_]+_ok)\b", line, re.I)
+                and not re.search(r"\b(?:not|skipped|ignored|failed)\b", line, re.I)
+            )
+        covered = self._covered_by_check(lines)
+        for key in self._explicit_violation_ids(sample, folded):
+            covered.pop(key, None)
         if covered:
             self._check_coverage[call_id] = covered
             for inv_id in covered:
@@ -668,7 +690,7 @@ class InvariantTracker:
             return []
         relevant: list[str] = []
         for inv_id, inv in self.invariants.items():
-            if not inv.components:
+            if not inv.components or "root" in self._edited_components:
                 relevant.append(inv_id)
                 continue
             if inv.components & self._edited_components or (
@@ -684,9 +706,16 @@ class InvariantTracker:
         check_ids = (
             self._check_coverage.keys() if cited_checks is None else cited_checks
         )
-        covered: set[str] = set()
+        matches: dict[str, set[int]] = {key: set() for key in relevant}
         for check_id in check_ids:
-            covered.update(self._check_coverage.get(check_id, ()))
+            for key, parts in self._check_coverage.get(check_id, {}).items():
+                if key in matches:
+                    matches[key].update(parts)
+        covered = {
+            k
+            for k, v in matches.items()
+            if len(v) >= max(1, len(self.invariants[k].conditions))
+        }
         return [
             inv_id
             for inv_id in relevant
@@ -699,7 +728,7 @@ class InvariantTracker:
     def check_draft(self, text: str) -> list[str]:
         if not self.invariants or not self._has_production_edit or not text:
             return []
-        sample = text[:_MAX_OUTPUT_SAMPLE]
+        sample = text
         folded = _fold(sample)
         hits = _id_violations(folded, self.invariants.keys())
         # Also detect lowercase/uppercase IDs directly from original text.
@@ -779,13 +808,26 @@ class InvariantTracker:
                 ):
                     self._edited_tokens.add(token)
 
-    def _covered_by_check(self, combined: str, folded: str) -> set[str]:
-        explicit = _referenced_ids(combined)
-        covered: set[str] = set()
+    def _covered_by_check(self, lines: tuple[str, ...]) -> dict[str, set[int]]:
+        # Only successful individual results count. Do not match the command,
+        # test directory, skipped siblings or aggregate suite labels.
+        names = []
+        for line in lines:
+            name = line.split("::")[-1].rsplit("/", 1)[-1]
+            name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+            names.append(_fold(name).replace("_", " ").replace("-", " "))
+        covered: dict[str, set[int]] = {}
         for inv_id in self.relevant_ids():
             inv = self.invariants[inv_id]
-            if inv_id in explicit or _matches_invariant_terms(folded, inv):
-                covered.add(inv_id)
+            groups = inv.conditions or (inv.match_terms,)
+            for index, terms in enumerate(groups):
+                condition = replace(inv, match_terms=terms)
+                if any(
+                    _matches_invariant_terms(name, condition)
+                    or (len(groups) == 1 and inv_id in _referenced_ids(name.upper()))
+                    for name in names
+                ):
+                    covered.setdefault(inv_id, set()).add(index)
         return covered
 
     def _explicit_violation_ids(self, combined: str, folded: str) -> set[str]:

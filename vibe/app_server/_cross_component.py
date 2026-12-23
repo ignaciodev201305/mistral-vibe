@@ -7,6 +7,8 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import TypedDict
 
+from vibe.app_server._check_observation import CheckKind, CheckObservation
+
 
 class CrossComponentSummary(TypedDict):
     multi_component: bool
@@ -218,12 +220,6 @@ _SCHEMA_RE = re.compile(
 _PY_FUNC_RE = re.compile(r"\bdef\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
 _JS_FUNC_RE = re.compile(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)")
 
-_TEST_RUNNER_RE = re.compile(
-    r"^(?:uv run |poetry run )?(?:"
-    r"(?:python3? -m )?(?:pytest|unittest)|cargo test|go test|"
-    r"(?:npm|yarn|pnpm|bun) (?:run )?test|make test|dotnet test|ctest|"
-    r"python3? (?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py)(?:\s|$)"
-)
 _PATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
 _DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:$")
 _BROAD_TARGETS = frozenset({".", "./", "./...", "tests", "tests/", "test", "test/"})
@@ -235,6 +231,11 @@ _RUNNER_WORDS = frozenset({
     "python3",
     "-m",
     "pytest",
+    "vitest",
+    "jest",
+    "mocha",
+    "node",
+    "playwright",
     "unittest",
     "cargo",
     "go",
@@ -335,14 +336,14 @@ def classify_component(path: str, cwd: str | Path | None = None) -> str | None:
         if part in _COMPONENT_ALIASES:
             return _COMPONENT_ALIASES[part]
     meaningful = [part for part in dir_parts if part not in _GENERIC_DIRS]
+    if len(meaningful) > 1 and meaningful[0] in {"crates", "packages", "apps"}:
+        return meaningful[1].replace("-", "_")
     if meaningful:
         return meaningful[0].replace("-", "_")
     stem = posix.stem.lower()
     if is_test_path(normalized):
         return _stem_component_hint(stem)
-    if stem in _COMPONENT_ALIASES:
-        return _COMPONENT_ALIASES[stem]
-    return "root"
+    return _COMPONENT_ALIASES.get(stem, "root")
 
 
 def _extract_path(arguments: Mapping[str, object]) -> str | None:
@@ -455,17 +456,23 @@ def _match_check_target(
 
 
 def _match_check_components(
-    command: str,
+    check: CheckObservation,
     known_components: set[str],
     component_stems: Mapping[str, set[str]],
     cwd: str | Path | None,
 ) -> set[str] | None:
     """Return covered component names, or None when a test runner ran broadly."""
-    stripped = command.strip()
-    if not _TEST_RUNNER_RE.match(stripped):
+    if check.kind not in {CheckKind.TEST, CheckKind.SCRIPT}:
         return set()
-
-    tokens = stripped.split()
+    tokens = check.tokens
+    directory = normalize_path(check.directory, cwd)
+    if directory:
+        if ".." in PurePosixPath(directory).parts or directory.startswith("/"):
+            return set()
+        component = classify_component(f"{directory}/__scope__", cwd)
+        if component not in known_components:
+            return set()
+        return {component}
     has_scope = False
     matched: set[str] = set()
     idx = 0
@@ -527,6 +534,7 @@ class CrossComponentTracker:
         *,
         failed: bool,
         passed_check: bool,
+        observation: CheckObservation | None = None,
     ) -> None:
         if failed:
             return
@@ -544,11 +552,13 @@ class CrossComponentTracker:
                 self._record_read(path)
             return
         if tool == "bash" and passed_check:
-            command = arguments.get("command")
-            if isinstance(command, str) and command.strip():
+            command = arguments.get("command", arguments.get("cmd"))
+            if observation is None and isinstance(command, str):
+                observation = CheckObservation.from_output(command, "")
+            if observation:
                 known = self._edited_components | self._read_components
                 self._check_coverage[call_id] = _match_check_components(
-                    command, known, self._component_stems, self._cwd
+                    observation, known, self._component_stems, self._cwd
                 )
 
     def invalidate(self) -> None:

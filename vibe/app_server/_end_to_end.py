@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum, auto
 import re
 
-from vibe.app_server._evidence_completion import normalize_check_tokens
+from vibe.app_server._check_command import normalize_check_tokens
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _FLOW_MARKER = re.compile(

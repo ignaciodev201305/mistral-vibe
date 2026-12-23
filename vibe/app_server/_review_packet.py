@@ -92,7 +92,7 @@ def _int_field(block: Mapping[str, object], key: str) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _check_output(data: object) -> str:
+def check_output(data: object) -> str:
     if isinstance(data, str):
         return data
     mapping = _mapping(data)
@@ -184,7 +184,7 @@ class ReviewPacket:
                 call_id,
                 tool,
                 arguments,
-                _check_output(data) if tool == "bash" else "",
+                check_output(data) if tool == "bash" else "",
                 failed=False,
                 passed_check=passed_check,
             )
@@ -209,6 +209,7 @@ class ReviewPacket:
         flow_checks: tuple[str, ...] = (),
         prose_coverage: str | None = None,
         partial: bool = False,
+        coverage: Mapping[str, object] | None = None,
     ) -> str:
         omissions = list(self._omitted)
 
@@ -247,6 +248,10 @@ class ReviewPacket:
             ]
         if self._invariants is not None:
             payload["invariants"] = self._invariants.summary()
+        if coverage:
+            for key in ("invariants", "cross_component"):
+                if key in coverage:
+                    payload[key] = coverage[key]
         return json.dumps(payload, ensure_ascii=False)
 
     def _omit(self, message: str) -> None:
@@ -395,7 +400,7 @@ class ReviewPacket:
             self._checks.pop(0)
             self._omit("Older check omitted to retain the latest results")
         command, _ = _text(arguments.get("command"), _MAX_TEXT_CHARS)
-        output, truncated = _text(_check_output(data), _MAX_TEXT_CHARS)
+        output, truncated = _text(check_output(data), _MAX_TEXT_CHARS)
         check: dict[str, object] = {"call_id": self._call_id(call_id)}
         if command is not None:
             check["command"] = command

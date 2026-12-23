@@ -86,7 +86,9 @@ _RENDER_TRIM_ORDER: Final[tuple[str, ...]] = (
     "pending",
 )
 
-type TaskStatus = Literal["in_progress", "retry", "partial", "verified"]
+type TaskStatus = Literal[
+    "in_progress", "retry", "partial", "verified", "failed", "blocked", "unverified"
+]
 
 
 def _sanitize_text(text: str) -> str:

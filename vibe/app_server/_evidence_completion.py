@@ -3,291 +3,33 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
-import shlex
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from vibe.app_server._check_command import (
+    is_check_command,
+    unrecognized_check_hint as unrecognized_check_hint,
+)
+from vibe.app_server._check_observation import CheckKind, CheckObservation
 from vibe.app_server._requirement_trace import RequirementResult, RequirementTrace
 
 if TYPE_CHECKING:
     from vibe.app_server._cross_component import CrossComponentTracker
     from vibe.app_server._invariants import InvariantTracker
-    from vibe.app_server._task_state import TaskState
+    from vibe.app_server._task_state import TaskState, TaskStatus
 
 _TAG = "<vibe-evidence>"
 _END = "</vibe-evidence>"
-_HARD_SHELL_META = frozenset(";\n\r`$|")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_TEST_SCRIPT_RE = re.compile(
-    r"^(?:test|lint|build|check|typecheck|vitest|jest)(?:[:_-].*)?$"
-)
-_PY_SCRIPT_RE = re.compile(r"^(?:[\w./-]+/)?(?:test[\w.-]*|smoke|verify)\.py$")
-_REJECTED_CHECK_FLAGS = frozenset({
-    "--version",
-    "-V",
-    "--help",
-    "-h",
-    "--collect-only",
-    "--co",
-    "--dry-run",
-    "--list",
-    "--list-tests",
-    "--no-run",
-})
 _FAILURE = re.compile(r"(?m)^\s*(?:FAILED|FAIL)\b|\b[1-9]\d* failed\b|--- FAIL:")
-_TRAILING_STDERR_REDIRECT_RE = re.compile(r"[ \t]+2>&1$")
-_SHELL_SEGMENT_SEPARATOR_RE = re.compile(r"&&|\|\||[|;&<>]|\r?\n")
-_UNRECOGNIZED_CHECK_HINT = (
-    "Use a single validation command on its own, without pipes, chaining, "
-    "or masking, so it can be recorded as evidence."
-)
-
-
-def _is_safe_setup_segment(segment: str) -> bool:
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        return False
-    match tokens:
-        case ["cd", target] if target and not target.startswith("-"):
-            return True
-        case ["export", *assignments] if assignments:
-            return all(_ENV_ASSIGN_RE.match(item) for item in assignments)
-        case _:
-            return False
-
-
-_LITERAL_ASSIGNMENT = re.compile(
-    r"""([a-zA-Z_][a-zA-Z_0-9]*)=(?:/[\w./:+-]*|'/[\w ./+:\-]*'|"/[\w ./+:\-]*")"""
-)
-_PATH_REFERENCE = re.compile(r'"\$(?:\{(\w+)\}|(\w+))([\w ./+:\-]*)"')
 
 
 def _runner_line(command: str) -> str:
     return command.rsplit("\n", 1)[-1].strip()
-
-
-def _strip_trailing_stderr_redirect(segment: str) -> str:
-    """Remove one harmless trailing ``2>&1`` (stderr merged into stdout)."""
-    return _TRAILING_STDERR_REDIRECT_RE.sub("", segment.rstrip(), count=1)
-
-
-def _script_runner(script: str) -> str | None:
-    """Accept only literal setup followed by one runner, without executing shell code."""
-    lines = [line.strip() for line in script.split("\n") if line.strip()]
-    if not lines or lines[0] != "set -euo pipefail":
-        return None
-    names: set[str] = set()
-    for line in lines[1:-1]:
-        assignment = _LITERAL_ASSIGNMENT.fullmatch(line)
-        if not assignment:
-            return None
-        names.add(assignment[1])
-
-    # Keep references opaque. In particular, don't substitute values into
-    # the command or expose setup values in the evidence annotation.
-    def reference(match: re.Match[str]) -> str:
-        if (match[1] or match[2]) not in names:
-            return match[0]
-        return f'"VARIABLE{match[3]}"'
-
-    runner = _strip_trailing_stderr_redirect(lines[-1])
-    if any(char in runner for char in "&<>#()\\"):
-        return None
-    return _PATH_REFERENCE.sub(reference, runner)
-
-
-def normalize_check_tokens(command: str) -> list[str] | None:
-    """Return normalized executable tokens for a direct or cd-prefixed check command.
-
-    Rejects shell pipelines, failure masking (`|| true`), subshells, and command lists.
-    Allows leading `cd <dir> &&` / `export K=V &&` setup segments, inline `K=V` env
-    assignments, wrapper prefixes (`uv run`, `npx`, `pnpm exec`, etc.), path-qualified
-    executables (`.venv/bin/python`, `./node_modules/.bin/vitest`), and one harmless
-    trailing `2>&1` on the single runner (also after a `cd ... &&` prefix). Any other
-    redirection (for example to a file or `/dev/null`) is rejected.
-    """
-    stripped = command.strip()
-    if "\n" in stripped:
-        stripped = _script_runner(stripped) or ""
-    if not stripped or any(ch in stripped for ch in _HARD_SHELL_META):
-        return None
-    segments = [part.strip() for part in stripped.split("&&")]
-    last = _strip_trailing_stderr_redirect(segments[-1])
-    if (
-        any(not part or any(c in part for c in "&<>#") for part in segments[:-1])
-        or not all(_is_safe_setup_segment(part) for part in segments[:-1])
-        or not last
-        or any(ch in last for ch in "&<>#")
-    ):
-        return None
-    try:
-        tokens = shlex.split(last)
-    except ValueError:
-        return None
-    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-        tokens = tokens[1:]
-    if not tokens or _REJECTED_CHECK_FLAGS.intersection(tokens):
-        return None
-    tokens = _unwrap_runner_prefix(tokens)
-    if not tokens:
-        return None
-    head = Path(tokens[0]).name
-    return [head, *tokens[1:]] if head != tokens[0] else tokens
-
-
-def _unwrap_runner_prefix(tokens: list[str]) -> list[str]:
-    while tokens:
-        head = Path(tokens[0]).name
-        rest = tokens[1:]
-        if head in {"uv", "poetry"} and rest and rest[0] == "run":
-            tokens = rest[2:] if len(rest) > 1 and rest[1] == "--" else rest[1:]
-            continue
-        if head in {"npx", "pnpx", "bunx"}:
-            tokens = rest[1:] if rest and rest[0] == "--" else rest
-            continue
-        if head in {"npm", "pnpm", "yarn"} and rest and rest[0] == "exec":
-            tokens = rest[2:] if len(rest) > 1 and rest[1] == "--" else rest[1:]
-            continue
-        break
-    return tokens
-
-
-# TypeScript accepts case-insensitive long options, including with a single dash.
-_TSC_NON_CHECK_FLAGS = frozenset({
-    "help",
-    "h",
-    "?",
-    "version",
-    "v",
-    "all",
-    "init",
-    "showconfig",
-    "listfilesonly",
-    "nocheck",
-    "watch",
-    "w",
-    "dry",
-    "clean",
-})
-_DIRECT_RUNNERS = frozenset({
-    "pytest",
-    "unittest",
-    "vitest",
-    "jest",
-    "mocha",
-    "mypy",
-    "pyright",
-    "ctest",
-})
-_JS_PKG_MANAGERS = frozenset({"npm", "yarn", "pnpm", "bun"})
-
-
-def _tokens_match_check(tokens: list[str]) -> bool:
-    """Whether normalized tokens have a recognized check shape, output aside."""
-    match tokens:
-        case ["python" | "python3", "-m", "build", *_]:
-            matched = True
-        case [head, *_] if head in _DIRECT_RUNNERS:
-            matched = True
-        case ["tsc", *args] if "--noEmit" in args:
-            following = args[args.index("--noEmit") + 1 :]
-            matched = (
-                not (following and following[0].lower() == "false")
-                and sum(arg.lower() == "--noemit" for arg in args) == 1
-                and not any(
-                    arg.lower().lstrip("-") in _TSC_NON_CHECK_FLAGS
-                    for arg in args
-                    if arg.startswith("-")
-                )
-            )
-        case ["python" | "python3", "-m", "pytest" | "unittest", *_]:
-            matched = True
-        case ["python" | "python3", script, *_] if _PY_SCRIPT_RE.match(script):
-            matched = True
-        case (
-            ["ruff", "check", *_]
-            | ["cargo", "test" | "check" | "clippy", *_]
-            | ["go", "test", *_]
-            | ["dotnet", "test", *_]
-            | ["make", "test" | "check" | "lint", *_]
-            | ["playwright", "test", *_]
-        ):
-            matched = True
-        case ["node", *args] if "--test" in args:
-            matched = True
-        case [pm, "run", script, *_] | [pm, script, *_] if (
-            pm in _JS_PKG_MANAGERS and _TEST_SCRIPT_RE.match(script)
-        ):
-            matched = True
-        case _:
-            matched = False
-    return matched
-
-
-def _is_check_command(command: str, output: str, *, failed: bool) -> bool:
-    tokens = normalize_check_tokens(command)
-    if not tokens:
-        return False
-    match tokens:
-        case ["python" | "python3", "-m", "build", *_]:
-            # A build proves artifact creation only, never installation or import.
-            return failed or bool(
-                re.search(
-                    r"(?m)^Successfully built [^\n]+(?:\.whl|\.tar\.gz)\s*$", output
-                )
-            )
-        case _:
-            return _tokens_match_check(tokens)
-
-
-def _segment_check_tokens(segment: str) -> list[str] | None:
-    """Tokens of one shell segment if it could be a single check on its own."""
-    segment = segment.strip().strip("()")
-    if not segment:
-        return None
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
-    tokens = [token.strip("()") for token in tokens]
-    tokens = [token for token in tokens if token]
-    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-        tokens = tokens[1:]
-    if not tokens or _REJECTED_CHECK_FLAGS.intersection(tokens):
-        return None
-    tokens = _unwrap_runner_prefix(tokens)
-    if not tokens:
-        return None
-    head = Path(tokens[0]).name
-    return [head, *tokens[1:]] if head != tokens[0] else tokens
-
-
-def unrecognized_check_hint(command: str) -> str | None:
-    """Hint for a rejected check attempt, or None when no hint applies.
-
-    Returns a fixed generic hint (never the command itself) only when the
-    command contains a would-be run of a recognized check but is not itself
-    accepted as one -- for example a check piped to ``tail``, chained after
-    another runner, or with its failure masked. Recognized checks, non-check
-    commands, and non-running variants (help, version, collection only)
-    return None.
-    """
-    if not command.strip():
-        return None
-    tokens = normalize_check_tokens(command)
-    if tokens is not None and _tokens_match_check(tokens):
-        return None
-    for segment in _SHELL_SEGMENT_SEPARATOR_RE.split(command):
-        segment_tokens = _segment_check_tokens(segment)
-        if segment_tokens is not None and _tokens_match_check(segment_tokens):
-            return _UNRECOGNIZED_CHECK_HINT
-    return None
 
 
 def _normalized_text(text: str) -> str:
@@ -297,11 +39,11 @@ def _normalized_text(text: str) -> str:
 # Only detect explicit overall claims. A component may genuinely be complete
 # while another is pending. Never infer success from natural language.
 _COMPLETE = re.compile(
-    r"\b(?:work|task|implementation|everything|all (?:phases|requirements))"
+    r"\b(?:work|task|implementation|everything|all (?:phases|requirements|tasks))"
     r"(?: itself)?(?: is| are| has been| have been)?(?: now)?(?: fully)?"
     r" (?:completed?|done|finished|verified|met|implemented)\b"
-    r"|\b(?:completed|finished|implemented) (?:all (?:phases|requirements)|the (?:whole|entire) task)\b"
-    r"|\b(?:trabajo|tarea|implementación|implementacion|todo|todas las fases)"
+    r"|\b(?:completed|finished|implemented) (?:all (?:phases|requirements|tasks)|the (?:whole|entire) task)\b"
+    r"|\b(?:trabajo|tarea|implementación|implementacion|todo|todas las (?:fases|tareas))"
     r"(?: está| esta| están| estan| quedó| quedo)?(?: totalmente)?"
     r" (?:complet[oa]s?|completad[oa]s?|terminad[oa]s?|list[oa]s?|verificad[oa]s?)\b"
     r"|^(?:done|completed?|finished|listo|hecho|terminado|completado)\b"
@@ -356,11 +98,50 @@ def _negative(output: str) -> bool:
     )
 
 
+_INCOMPLETE = {"partial", "failed", "blocked", "unverified"}
+_DESCRIPTION_HEADING = re.compile(
+    r"^#{1,4}\s+(?:cli contract|usage|limitations?|implementation notes|design|"
+    r"contrato (?:de la )?cli|uso|limitaciones|diseño|notas de implementación)\s*:?\s*$",
+    re.I,
+)
+_UNSAFE_DESCRIPTION = re.compile(
+    r"vibe-evidence|chatcmpl-|evidence[_ ]id|typescript:\d|"
+    r"\b(?:passes|pass|passed|passing|verified|validated|successful(?:ly)?|green|"
+    r"done|complete[d]?|implemented|fixed|no errors|no failures|"
+    r"aprob\w*|pasaron|verificad\w*|complet\w*|implementad\w*|sin errores)\b",
+    re.I,
+)
+_MAX_DESCRIPTION = 2400
+
+
+def _descriptive_sections(body: str) -> str:
+    """Recover only bounded public documentation after validating the envelope."""
+    kept = []
+    budget = _MAX_DESCRIPTION
+    for section in re.split(r"(?m)(?=^#{1,6}\s)", body):
+        title, _, content = section.strip().partition("\n")
+        if not _DESCRIPTION_HEADING.fullmatch(title) or not content:
+            continue
+        lines = [
+            line
+            for line in content.splitlines()
+            if not _UNSAFE_DESCRIPTION.search(line) and not _completion_claim(line)
+        ]
+        excerpt = "\n".join(lines).strip()
+        if not excerpt or excerpt.count(chr(96) * 3) % 2:
+            continue
+        block = f"{title}\n{excerpt}"
+        if len(block) <= budget:
+            kept.append(block)
+            budget -= len(block) + 2
+    return "\n\n".join(kept)
+
+
 class _Report(BaseModel):
     model_config = ConfigDict(
         extra="forbid", strict=True, str_strip_whitespace=True, str_min_length=1
     )
-    status: Literal["verified", "partial"]
+    status: Literal["verified", "partial", "unverified", "blocked", "failed"]
     checks: list[str]
     open: list[str]
 
@@ -379,6 +160,12 @@ class CheckRecord:
     call_id: str
     command: str
     passed: bool
+    runner: str
+    kind: CheckKind
+    directory: str | None
+    empty: bool
+    ran: bool
+    files: tuple[str, ...]
     flow: bool = False
 
 
@@ -441,6 +228,8 @@ class EvidenceCompletion:
         self._last_invalidated: list[CheckRecord] = []
         self._failed: dict[str, str] = {}
         self._retry_reason: str | None = None
+        self._last_gap: str | None = None
+        self._description = ""
 
     def bind_plan(self, criteria: list[str]) -> dict[str, str]:
         """Freeze the first complete read so a later edit cannot erase criteria."""
@@ -465,7 +254,7 @@ class EvidenceCompletion:
             return None
         from vibe.app_server._task_state import TaskState
 
-        status: Literal["in_progress", "retry", "partial", "verified"] = "in_progress"
+        status: TaskStatus = "in_progress"
         pending: list[str] = []
         report = None
         if decision is not None:
@@ -475,14 +264,16 @@ class EvidenceCompletion:
             elif decision.reason == "verified":
                 status = "verified"
                 report = self._report
-            elif decision.reason == "partial":
-                status = "partial"
+            elif decision.reason in _INCOMPLETE and self._report:
+                status = self._report.status
                 report = self._report
                 if report:
                     pending.extend(report.open)
             else:
-                status = "partial"
-                pending.append(f"Verification incomplete ({decision.reason})")
+                status = "failed" if self._failed else "unverified"
+                pending.append(
+                    self._last_gap or f"Verification incomplete ({decision.reason})"
+                )
         if self._review_gap:
             pending.append(self._review_gap)
         risks = list(report.risks) if report else []
@@ -490,10 +281,9 @@ class EvidenceCompletion:
             risks.append(self._review_risk)
         checks = []
         for rec in self._checks.values():
-            tokens = normalize_check_tokens(rec.command)
-            runner = tokens[0] if tokens else rec.command.split()[0]
-            outcome = "passed" if rec.passed else "failed"
-            kind = "flow" if rec.flow else "check"
+            runner = rec.runner
+            outcome = "empty" if rec.empty else "passed" if rec.passed else "failed"
+            kind = "flow" if rec.flow else rec.kind.value
             checks.append(f"{runner} {kind}: {outcome}")
         if self._invalidated and not checks:
             pending.append("Rerun invalidated checks")
@@ -528,6 +318,14 @@ class EvidenceCompletion:
 
     def check_record(self, call_id: str) -> CheckRecord | None:
         return self._checks.get(call_id)
+
+    def review_coverage(self) -> dict[str, object]:
+        coverage: dict[str, object] = {}
+        if self._cross_component is not None:
+            coverage["cross_component"] = self._cross_component.summary()
+        if self._invariants is not None:
+            coverage["invariants"] = self._invariants.summary()
+        return coverage
 
     def last_invalidated(self) -> tuple[CheckRecord, ...]:
         return tuple(self._last_invalidated)
@@ -606,35 +404,58 @@ class EvidenceCompletion:
             flow = is_flow_command(command)
             if flow and not failed:
                 failed = not verifies_flow(command, output)
-        if not (flow or _is_check_command(command, output, failed=failed)):
+        if not (flow or is_check_command(command, output, failed=failed)):
             return False
-        passed = not failed and not _negative(output)
+        observation = CheckObservation.from_output(command, output)
+        if observation is None:
+            return False
+        results = observation.results
+        passed = not (failed or results.failed or results.empty or _negative(output))
         if self._invariants is not None:
             self._invariants.record(
-                call_id, name, arguments, output, failed=failed, passed_check=passed
+                call_id,
+                name,
+                arguments,
+                output,
+                failed=failed,
+                passed_check=passed,
+                observation=observation,
             )
         self._checks[call_id] = CheckRecord(
             call_id=call_id,
             command=_runner_line(command),
             passed=passed,
+            runner=observation.runner,
+            kind=observation.kind,
+            directory=observation.directory,
+            empty=results.empty,
+            ran=results.ran,
+            files=tuple(self._edited_files),
             flow=flow and passed,
         )
         self._invalidated.pop(call_id, None)
         if self._cross_component is not None:
             self._cross_component.record(
-                call_id, name, arguments, failed=failed, passed_check=passed
+                call_id,
+                name,
+                arguments,
+                failed=failed,
+                passed_check=passed,
+                observation=observation,
             )
         # A different passing suite cannot clear a failed counterexample.
-        runner = _strip_trailing_stderr_redirect(command)
+        runner = re.sub(r"[ \t]+2>&1$", "", command)
         if passed:
             if self._trace is not None:
                 self._trace.checked(call_id, output)
             self._failed.pop(runner, None)
-        else:
+        elif not results.empty or failed or results.failed:
             self._failed[runner] = call_id
         return passed
 
     def evaluate(self, text: str) -> Decision:
+        self._description = ""
+        self._report = None
         body, _, line = text.rstrip().rpartition("\n")
         line = line.strip()
         if not line.startswith(_TAG):
@@ -660,10 +481,11 @@ class EvidenceCompletion:
                 )
             return self._problem("format", detail)
         decision = self._validate_report(report, body)
-        if isinstance(report, _TaskReport) and decision.reason in {
-            "verified",
-            "partial",
-        }:
+        if (
+            isinstance(report, _TaskReport)
+            and decision.action == "replace"
+            and decision.reason == report.status
+        ):
             self._report = report
         return decision
 
@@ -714,7 +536,7 @@ class EvidenceCompletion:
                         if resolved not in expanded_row:
                             expanded_row.append(resolved)
                 row.checks = expanded_row
-            if report.status == "partial" and self._retry_reason is not None:
+            if report.status != "verified" and self._retry_reason is not None:
                 # A partial close after the one correction is never proof. Mark
                 # unreported plan rows pending without losing the actual blocker.
                 listed = {row.id for row in report.requirements}
@@ -730,14 +552,23 @@ class EvidenceCompletion:
                     if key.startswith("P") and key not in listed
                 )
             issues = self._trace.validate(
-                report.requirements, report.status, report.checks
+                report.requirements,
+                "verified" if report.status == "verified" else "partial",
+                report.checks,
             )
             if issues:
                 return self._problem("requirements", " ".join(issues))
             for row in report.requirements:
                 report.open.extend(f"{row.id}: {item}" for item in row.pending)
-        if report.status == "partial":
-            return self._partial(report, body)
+        if report.status != "verified":
+            partial = self._partial(report, body)
+            if partial.action == "retry" or report.status == "partial":
+                return partial
+            return replace(
+                partial,
+                reason=report.status,
+                text=f"{report.status.capitalize()}.\n\n{partial.text}",
+            )
         return self._verified(report, body)
 
     def _verified(self, report: _Report, body: str) -> Decision:
@@ -755,6 +586,7 @@ class EvidenceCompletion:
             return self._problem(
                 "unverified", "Cite a passing check after the last edit."
             )
+        self._description = _descriptive_sections(body)
         if problem := self._coverage_problem(report.checks, body):
             return problem
         flow_checks: tuple[str, ...] = ()
@@ -824,7 +656,9 @@ class EvidenceCompletion:
                     "invariant",
                     "Unverified relevant invariants: "
                     + ", ".join(unverified_invariants)
-                    + ". Run checks covering these invariants or report partial.",
+                    + ". Use verbose output showing the specific passing test for each "
+                    "condition. Filter names, skipped cases and totals alone cannot verify behavior. "
+                    "If unavailable, explain the gap and report partial.",
                 )
         return None
 
@@ -835,6 +669,7 @@ class EvidenceCompletion:
             return self._problem("missing_issue", "List the pending issues in open.")
         details = _pending_details(report.open)
         if _completion_claim(body) or details != report.open:
+            self._description = _descriptive_sections(body)
             report.open = details or ["Verification incomplete."]
             return Decision("replace", self._incomplete_summary(report.open), "partial")
         visible = _normalized_text(body)
@@ -887,6 +722,8 @@ class EvidenceCompletion:
     def _incomplete_summary(self, issues: list[str]) -> str:
         # Never publish the discarded claim of success as part of the fallback.
         lines = ["Partial result. Verification incomplete."]
+        if self._description:
+            lines.extend(["", self._description, ""])
         if self._edited_files:
             lines.append("Changes: " + ", ".join(self._edited_files) + ".")
         valid = [rec for rec in self._checks.values() if rec.passed]
@@ -915,6 +752,7 @@ class EvidenceCompletion:
         return "\n".join(lines)
 
     def _problem(self, reason: str, detail: str) -> Decision:
+        self._last_gap = detail
         if self._retry_reason is not None:
             summary = self._incomplete_summary(
                 _pending_details([self._retry_reason, detail])
