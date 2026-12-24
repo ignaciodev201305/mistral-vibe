@@ -198,3 +198,100 @@ def test_verifies_flow_rejects_non_e2e_or_unverified_evidence(
 def test_cd_and_venv_prefixed_flow_commands_verify(command: str, output: str) -> None:
     assert is_flow_command(command) is True
     assert verifies_flow(command, output) is True
+
+
+_GO_PASS_OUTPUT = (
+    "=== RUN   TestFlow\n"
+    "--- PASS: TestFlow (0.00s)\n"
+    "PASS\n"
+    "ok  \texample.com/tests/e2e\t0.123s\n"
+)
+_TAP_PASS_OUTPUT = "TAP version 13\nok 1 - flow\n1..1\n# tests 1\n# pass 1\n# fail 0\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("go test -v ./tests/e2e/...", _GO_PASS_OUTPUT),
+        ("go test ./tests/e2e/...", "ok  \texample.com/tests/e2e\t0.123s\n"),
+        ("go test -run E2E ./tests/e2e/...", _GO_PASS_OUTPUT),
+        ("go test -run=E2E ./tests/e2e/...", _GO_PASS_OUTPUT),
+        ("go test ./tests/integration/...", _GO_PASS_OUTPUT),
+        ("node --test tests/e2e/", _TAP_PASS_OUTPUT),
+        ("node --test tests/integration/", _TAP_PASS_OUTPUT),
+        ("node --test --test-name-pattern=e2e tests/e2e/", _TAP_PASS_OUTPUT),
+        ("node --test --test-name-pattern e2e tests/e2e/", _TAP_PASS_OUTPUT),
+        (
+            "node --test tests/e2e/",
+            "TAP version 13\n# Subtest: flow\nok 1 - flow\n1..1\n# tests 1\n# pass 1\n# fail 0\n",
+        ),
+    ],
+)
+def test_go_and_node_test_flow_commands_verify(command: str, output: str) -> None:
+    assert is_flow_command(command) is True
+    assert verifies_flow(command, output) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        # No flow target in the command
+        ("go test ./...", "ok  \texample.com/pkg\t0.123s\n"),
+        ("go test", "ok  \texample.com/pkg\t0.123s\n"),
+        ("node --test", _TAP_PASS_OUTPUT),
+        # Unit-test targets
+        ("go test -v ./tests/unit/...", _GO_PASS_OUTPUT),
+        ("node --test tests/unit/", _TAP_PASS_OUTPUT),
+        # Flow exclusions
+        ("go test -skip E2E ./tests/e2e/...", "ok  \texample.com/tests/e2e\t0.123s\n"),
+        ("go test -skip=E2E ./tests/e2e/...", "ok  \texample.com/tests/e2e\t0.123s\n"),
+        ("node --test --test-skip-pattern=e2e tests/e2e/", _TAP_PASS_OUTPUT),
+        # Skipped-only runs never accredit a flow
+        (
+            "go test -v ./tests/e2e/...",
+            "=== RUN   TestFlow\n"
+            "--- SKIP: TestFlow (0.00s)\n"
+            "PASS\n"
+            "ok  \texample.com/tests/e2e\t0.123s\n",
+        ),
+        (
+            "node --test tests/e2e/",
+            "TAP version 13\n"
+            "ok 1 - flow # SKIP disabled\n"
+            "1..1\n"
+            "# tests 1\n"
+            "# pass 0\n"
+            "# fail 0\n"
+            "# skipped 1\n",
+        ),
+        # Zero-test runs never accredit a flow
+        (
+            "go test -run TestFlow ./tests/e2e/...",
+            "testing: warning: no tests to run\n"
+            "PASS\n"
+            "ok  \texample.com/tests/e2e\t0.001s\n",
+        ),
+        (
+            "node --test tests/e2e/",
+            "TAP version 13\n1..0\n# tests 0\n# pass 0\n# fail 0\n",
+        ),
+        # Failures
+        (
+            "go test -v ./tests/e2e/...",
+            "--- FAIL: TestFlow (0.01s)\nFAIL\nFAIL\texample.com/tests/e2e\t0.123s\n",
+        ),
+        (
+            "node --test tests/e2e/",
+            "TAP version 13\nnot ok 1 - flow\n1..1\n# tests 1\n# pass 0\n# fail 1\n",
+        ),
+        # Mismatched runner output
+        ("go test -v ./tests/e2e/...", "1 passed in 0.02s"),
+        ("node --test tests/e2e/", "1 passed in 0.02s"),
+        ("go test -v ./tests/e2e/...", _TAP_PASS_OUTPUT),
+        ("node --test tests/e2e/", _GO_PASS_OUTPUT),
+    ],
+)
+def test_go_and_node_test_flow_commands_reject_unverified_evidence(
+    command: str, output: str
+) -> None:
+    assert verifies_flow(command, output) is False

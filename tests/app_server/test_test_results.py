@@ -7,6 +7,7 @@ import pytest
 from vibe.app_server._test_results import (
     MAX_STORED_LINE_CHARS,
     MAX_STORED_RESULT_LINES,
+    ResultFormat,
     TestResults,
     parse_test_results,
 )
@@ -568,3 +569,92 @@ def test_duplicate_passing_lines_are_kept_in_order() -> None:
     result = parse_test_results(f"{line}\n{line}\n")
 
     assert result.passed == (line, line)
+
+
+def test_playwright_summary_lines() -> None:
+    result = parse_test_results("  4 passed, 1 skipped (3.4s)\n")
+
+    assert result.ran is True
+    assert result.failed is False
+    assert result.empty is False
+    assert result.passed_formats == frozenset({ResultFormat.PLAYWRIGHT})
+
+
+def test_playwright_failed_and_timed_out_lines() -> None:
+    failed = parse_test_results("1 failed, 1 passed (1.2s)\n")
+    assert failed.failed is True
+    assert failed.ran is True
+
+    timed_out = parse_test_results("1 timed out (30.0s)\n1 passed (31.2s)\n")
+    assert timed_out.failed is True
+
+
+def test_playwright_zero_passed_and_skipped_only_are_empty() -> None:
+    zero = parse_test_results("0 passed (0.1s)\n")
+    assert zero.empty is True
+    assert zero.ran is False
+    assert zero.passed_formats == frozenset()
+
+    skipped = parse_test_results("2 skipped (0.2s)\n")
+    assert skipped.empty is True
+    assert skipped.ran is False
+
+
+def test_playwright_flaky_alone_never_passes() -> None:
+    result = parse_test_results("1 flaky (2.0s)\n")
+
+    assert result.ran is False
+    assert result.failed is False
+    assert result.empty is False
+    assert result.passed_formats == frozenset()
+
+
+def test_mocha_summary_lines() -> None:
+    result = parse_test_results("  2 passing (1.5s)\n  1 pending\n")
+
+    assert result.ran is True
+    assert result.failed is False
+    assert result.empty is False
+    assert result.passed_formats == frozenset({ResultFormat.MOCHA})
+
+    failing = parse_test_results("  1 passing (1.5s)\n  1 failing\n")
+    assert failing.failed is True
+
+
+def test_passed_formats_attribute_each_runner_family() -> None:
+    assert parse_test_results("1 passed in 0.02s\n").passed_formats == frozenset({
+        ResultFormat.PYTEST
+    })
+    assert parse_test_results(
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    ).passed_formats == frozenset({ResultFormat.CARGO})
+    assert parse_test_results("--- PASS: TestFlow (0.00s)\n").passed_formats == (
+        frozenset({ResultFormat.GO})
+    )
+    assert parse_test_results("ok 1 - flow\n").passed_formats == frozenset({
+        ResultFormat.TAP
+    })
+    assert parse_test_results(
+        "test_a (tests.test_a) ... ok\nRan 1 test\nOK\n"
+    ).passed_formats == frozenset({ResultFormat.UNITTEST})
+    assert parse_test_results("Tests:       2 passed, 2 total\n").passed_formats == (
+        frozenset({ResultFormat.JEST})
+    )
+    assert parse_test_results("Tests  4 passed (4)\n").passed_formats == frozenset({
+        ResultFormat.VITEST
+    })
+
+
+def test_skipped_only_and_zero_runs_have_no_passed_formats() -> None:
+    for output in (
+        "1 skipped in 0.02s\n",
+        "no tests ran in 0.01s\n",
+        "collected 0 items\n",
+        "--- SKIP: TestFlow (0.00s)\nPASS\nok  \tpkg\t0.001s\n",
+        "testing: warning: no tests to run\nPASS\nok  \tpkg\t0.001s\n",
+        "1..0\n# tests 0\n# pass 0\n# fail 0\n",
+        "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+    ):
+        result = parse_test_results(output)
+        assert result.passed_formats == frozenset(), output
+        assert result.ran is False, output

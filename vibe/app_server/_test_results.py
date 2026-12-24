@@ -2,17 +2,34 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum, auto
 import re
 
 __all__ = [
     "MAX_STORED_LINE_CHARS",
     "MAX_STORED_RESULT_LINES",
+    "ResultFormat",
     "TestResults",
     "parse_test_results",
 ]
 
 MAX_STORED_RESULT_LINES = 1000
 MAX_STORED_LINE_CHARS = 1024
+
+
+class ResultFormat(StrEnum):
+    """Test-runner output family that produced passing evidence."""
+
+    TAP = auto()
+    GO = auto()
+    CARGO = auto()
+    UNITTEST = auto()
+    PYTEST = auto()
+    JEST = auto()
+    VITEST = auto()
+    MOCHA = auto()
+    PLAYWRIGHT = auto()
+
 
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;:?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
@@ -70,6 +87,19 @@ _MARKER_CATEGORY = {
     "✎": "skipped",
 }
 
+_JS_SUMMARY_WORD = (
+    r"passed|passing|failed|failing|skipped|pending|flaky|timed out|interrupted"
+)
+_JS_SUMMARY_DURATION_RE = re.compile(
+    rf"^(?P<segments>\d+\s+(?:{_JS_SUMMARY_WORD})"
+    rf"(?:,\s*\d+\s+(?:{_JS_SUMMARY_WORD}))*"
+    rf")\s+\((?P<duration>\d[\d.]*)(?:ms|s|m|h)\)$"
+)
+_JS_SUMMARY_BARE_RE = re.compile(
+    r"^(?P<segments>\d+\s+(?:failed|failing|skipped|pending|flaky|timed out|interrupted))$"
+)
+_JS_SUMMARY_SEGMENT_RE = re.compile(rf"(\d+)\s+({_JS_SUMMARY_WORD})\b")
+
 
 @dataclass(frozen=True, slots=True)
 class TestResults:
@@ -80,6 +110,7 @@ class TestResults:
     failed: bool = False
     empty: bool = False
     ran: bool = False
+    passed_formats: frozenset[ResultFormat] = frozenset()
 
 
 @dataclass
@@ -90,6 +121,7 @@ class _State:
     failed_total: int = 0
     skipped_total: int = 0
     other_executed_total: int = 0
+    passed_formats: set[ResultFormat] = field(default_factory=set)
     saw_passed_individual: bool = False
     saw_failed_individual: bool = False
     saw_skipped_individual: bool = False
@@ -111,9 +143,10 @@ class _State:
     tap_fail_total: int = 0
     tap_counts_seen: bool = False
 
-    def add_passed(self, line: str) -> None:
+    def add_passed(self, line: str, *formats: ResultFormat) -> None:
         self.saw_passed_individual = True
         self.saw_executed_individual = True
+        self.passed_formats.update(formats)
         self._store(self.passed_lines, line)
 
     def add_skipped(self, line: str) -> None:
@@ -140,6 +173,8 @@ def _tap_count(state: _State, kind: str, count: int) -> None:
         case "pass":
             state.tap_pass_total += count
             state.passed_total += count
+            if count > 0:
+                state.passed_formats.add(ResultFormat.TAP)
         case "fail":
             state.tap_fail_total += count
             state.failed_total += count
@@ -168,7 +203,7 @@ def _tap_line(state: _State, line: str) -> bool:
         elif match[1] == "not ok":
             state.add_failed()
         else:
-            state.add_passed(line)
+            state.add_passed(line, ResultFormat.TAP)
         return True
     return False
 
@@ -186,7 +221,7 @@ def _go_line(state: _State, line: str) -> bool:
         state.go_individual_seen = True
         match match[1]:
             case "PASS":
-                state.add_passed(line)
+                state.add_passed(line, ResultFormat.GO)
             case "FAIL":
                 state.add_failed()
             case "SKIP":
@@ -212,6 +247,8 @@ def _cargo_line(state: _State, line: str) -> bool:
         state.passed_total += passed
         state.failed_total += failed
         state.skipped_total += int(match[4])
+        if passed > 0:
+            state.passed_formats.add(ResultFormat.CARGO)
         if match[1] == "FAILED":
             state.saw_failure = True
         if passed == 0 and failed == 0:
@@ -223,7 +260,7 @@ def _cargo_line(state: _State, line: str) -> bool:
     if match := _CARGO_TEST_RE.match(line):
         match match[1]:
             case "ok":
-                state.add_passed(line)
+                state.add_passed(line, ResultFormat.CARGO)
             case "FAILED":
                 state.add_failed()
             case "ignored":
@@ -244,7 +281,7 @@ def _unittest_status_count(state: _State, key: str, value: int) -> None:
 
 def _unittest_test(state: _State, line: str, word: str) -> None:
     if word == "ok":
-        state.add_passed(line)
+        state.add_passed(line, ResultFormat.UNITTEST)
     elif word in {"FAIL", "ERROR"}:
         state.add_failed()
     elif word.startswith("skipped"):
@@ -290,7 +327,7 @@ def _pytest_summary_counts(line: str) -> dict[str, int] | None:
 def _apply_pytest_status(state: _State, line: str, status: str) -> None:
     match status:
         case "PASSED" | "XPASS":
-            state.add_passed(line)
+            state.add_passed(line, ResultFormat.PYTEST)
         case "SKIPPED":
             state.add_skipped(line)
         case "FAILED" | "ERROR":
@@ -309,6 +346,8 @@ def _pytest_line(state: _State, line: str) -> bool:
         state.failed_total += failed
         state.skipped_total += counts.get("skipped", 0)
         state.other_executed_total += counts.get("xfailed", 0)
+        if passed > 0:
+            state.passed_formats.add(ResultFormat.PYTEST)
         if passed == 0 and failed == 0 and counts.get("xfailed", 0) == 0:
             state.zero_seen = True
         return True
@@ -350,9 +389,12 @@ def _vitest_file_counts(state: _State, category: str, match: re.Match[str]) -> N
         skipped = total - failed
     elif category == "failed" and failed == 0 and total > 0:
         failed = 1
-    state.passed_total += max(0, total - failed - skipped)
+    passed = max(0, total - failed - skipped)
+    state.passed_total += passed
     state.failed_total += failed
     state.skipped_total += skipped
+    if passed > 0:
+        state.passed_formats.add(ResultFormat.VITEST)
 
 
 def _marker_line(state: _State, line: str) -> None:
@@ -362,7 +404,8 @@ def _marker_line(state: _State, line: str) -> None:
         return
     match category:
         case "passed":
-            state.add_passed(line)
+            # Bare marker lines are consistent with both jest and vitest verbose output.
+            state.add_passed(line, ResultFormat.JEST, ResultFormat.VITEST)
         case "failed":
             state.add_failed()
         case _:
@@ -375,9 +418,15 @@ def _jest_vitest_line(state: _State, line: str) -> bool:
         return True
     if counts := _summary_counts(line, _TESTS_SUMMARY_RE):
         state.tests_summary_seen = True
-        state.passed_total += counts.get("passed", 0)
+        passed = counts.get("passed", 0)
+        state.passed_total += passed
         state.failed_total += counts.get("failed", 0)
         state.skipped_total += counts.get("skipped", 0) + counts.get("todo", 0)
+        if passed > 0:
+            family = (
+                ResultFormat.JEST if line.startswith("Tests:") else ResultFormat.VITEST
+            )
+            state.passed_formats.add(family)
         if counts.get("passed", 0) == 0 and counts.get("failed", 0) == 0:
             state.zero_seen = True
         return True
@@ -397,6 +446,41 @@ def _jest_vitest_line(state: _State, line: str) -> bool:
     return False
 
 
+def _js_summary_line(state: _State, line: str) -> bool:
+    """Playwright (``N passed (D)``) and mocha (``N passing (D)``) summaries."""
+    found = _JS_SUMMARY_DURATION_RE.match(line) or _JS_SUMMARY_BARE_RE.match(line)
+    if found is None:
+        return False
+    passed = failed = skipped = flaky = 0
+    for amount, word in _JS_SUMMARY_SEGMENT_RE.findall(found["segments"]):
+        count = int(amount)
+        match word:
+            case "passed":
+                passed += count
+                if count > 0:
+                    state.passed_formats.add(ResultFormat.PLAYWRIGHT)
+            case "passing":
+                passed += count
+                if count > 0:
+                    state.passed_formats.add(ResultFormat.MOCHA)
+            case "failed" | "failing" | "timed out" | "interrupted":
+                failed += count
+            case "skipped" | "pending":
+                skipped += count
+            case "flaky":
+                # Flaky tests passed only on retry; never enough on their own.
+                flaky += count
+    state.passed_total += passed
+    state.failed_total += failed
+    state.skipped_total += skipped
+    state.other_executed_total += flaky
+    if failed > 0:
+        state.saw_failure = True
+    if passed == 0 and failed == 0 and flaky == 0:
+        state.zero_seen = True
+    return True
+
+
 def _apply_unittest_totals(state: _State) -> None:
     if not state.unittest_status_seen:
         state.other_executed_total += state.unittest_ran_total
@@ -412,6 +496,8 @@ def _apply_unittest_totals(state: _State) -> None:
     state.failed_total += state.unittest_failed_total
     state.skipped_total += state.unittest_skipped_total
     state.other_executed_total += state.unittest_xfail_total
+    if passed > 0:
+        state.passed_formats.add(ResultFormat.UNITTEST)
 
 
 def _apply_weak_evidence(state: _State) -> None:
@@ -419,12 +505,14 @@ def _apply_weak_evidence(state: _State) -> None:
     # finer-grained evidence contradicts them.
     if state.go_package_pass_seen and not state.go_individual_seen:
         state.passed_total += 1
+        state.passed_formats.add(ResultFormat.GO)
     if (
         state.jest_pass_file_seen
         and not state.tests_summary_seen
         and not state.saw_skipped_individual
     ):
         state.passed_total += 1
+        state.passed_formats.add(ResultFormat.JEST)
 
 
 def _build_results(state: _State) -> TestResults:
@@ -451,6 +539,7 @@ def _build_results(state: _State) -> TestResults:
         failed=failed,
         empty=empty,
         ran=ran,
+        passed_formats=frozenset(state.passed_formats),
     )
 
 
@@ -460,6 +549,7 @@ _HANDLERS: tuple[Callable[[_State, str], bool], ...] = (
     _cargo_line,
     _unittest_line,
     _pytest_line,
+    _js_summary_line,
     _jest_vitest_line,
 )
 

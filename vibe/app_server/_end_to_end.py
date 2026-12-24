@@ -6,8 +6,9 @@ from enum import StrEnum, auto
 import re
 
 from vibe.app_server._check_command import normalize_check_tokens
+from vibe.app_server._check_observation import CheckObservation
+from vibe.app_server._test_results import ResultFormat
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _FLOW_MARKER = re.compile(
     r"(?:^|[/_.:\\-])(?:e2e|end[-_]?to[-_]?end|integrations?|contracts?)(?:$|[/_.:\\-])",
     re.IGNORECASE,
@@ -30,18 +31,6 @@ _FLOW_WORD = re.compile(
     r"\b(?:e2e|end[-_]?to[-_]?end|integrations?|contracts?)\b", re.IGNORECASE
 )
 
-_REJECTED_FLAGS = frozenset({
-    "--version",
-    "-V",
-    "--help",
-    "-h",
-    "--collect-only",
-    "--co",
-    "--dry-run",
-    "--list",
-    "--list-tests",
-    "--no-run",
-})
 _PYTEST_VALUE_FLAGS = frozenset({
     "-c",
     "-n",
@@ -65,54 +54,73 @@ _PYTEST_VALUE_FLAGS = frozenset({
     "--timeout",
 })
 _CARGO_DISALLOWED_FLAGS = frozenset({"--lib", "--bins", "--doc", "--tests"})
-
-_FAILURE_RE = re.compile(
-    r"(?im)(?:^\s*(?:FAILED|FAIL|ERROR)\b|"
-    r"^\s*[^\s:]+\.py::[^\s\[]+(?:\[[^\]]+\])?\s+(?:FAILED|ERROR)(?:\s+\[\s*\d+%\])?\s*$|"
-    r"\b[1-9]\d*\s+(?:failed|failing|timed out|interrupted)\b|"
-    r"(?:,\s*|\b)[1-9]\d*\s+errors?\s+in\s+\d+(?:\.\d+)?s\b|"
-    r",\s*[1-9]\d*\s+errors?\b|"
-    r"^\s*test result:\s+FAILED\.|"
-    r"--- FAIL:|"
-    r"^\s*no tests ran\b|"
-    r"^\s*collected 0 items\b|"
-    r"^\s*No tests found\b)"
-)
-_PYTEST_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*=*\s*(?:\d+\s+(?:skipped|deselected|xfailed|xpassed|warnings?),\s+)*"
-    r"[1-9]\d*\s+passed"
-    r"(?:,\s+\d+\s+(?:skipped|deselected|xfailed|xpassed|warnings?))*"
-    r"\s+in\s+\d+(?:\.\d+)?s(?:\s+\(\d+:\d+:\d+\))?\s*=*\s*$"
-)
-_PYTEST_VERBOSE_PASS = re.compile(
-    r"(?m)^\s*(?P<nodeid>[^\s:]+\.py::[^\s\[]+(?:\[[^\]]+\])?)"
-    r"\s+PASSED(?:\s+\[\s*\d+%\])?\s*$"
-)
-_PLAYWRIGHT_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*[1-9]\d*\s+passed(?:,\s+\d+\s+(?:skipped|flaky))?"
-    r"\s+\(\d+(?:\.\d+)?(?:ms|s|m|h)\)\s*$"
-)
-_JEST_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*Tests:\s+(?:\d+\s+(?:skipped|todo),\s+)*[1-9]\d*\s+passed,\s+\d+\s+total\s*$"
-)
-_VITEST_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*Tests\s+[1-9]\d*\s+passed(?:\s+\|\s+\d+\s+(?:skipped|todo))?\s+\(\d+\)\s*$"
-)
-_MOCHA_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*[1-9]\d*\s+passing\s+\(\d+(?:\.\d+)?(?:ms|s|m|h)\)\s*$"
-)
-_CARGO_SUMMARY_PASS = re.compile(
-    r"(?m)^\s*test result:\s+ok\.\s+[1-9]\d*\s+passed;\s+0\s+failed;\s+"
-    r"\d+\s+ignored;\s+\d+\s+measured;\s+\d+\s+filtered out"
-    r"(?:;\s+finished in\s+\d+(?:\.\d+)?s)?\s*$"
-)
+_GO_EXPR_FLAGS = frozenset({"-run", "-skip"})
+_GO_VALUE_FLAGS = frozenset({
+    "-args",
+    "-asmflags",
+    "-bench",
+    "-benchtime",
+    "-buildvcs",
+    "-compiler",
+    "-count",
+    "-covermode",
+    "-coverpkg",
+    "-coverprofile",
+    "-cpu",
+    "-cpuprofile",
+    "-exec",
+    "-gccgoflags",
+    "-gcflags",
+    "-installsuffix",
+    "-ldflags",
+    "-memprofile",
+    "-blockprofile",
+    "-mutexprofile",
+    "-mod",
+    "-modfile",
+    "-o",
+    "-outputdir",
+    "-overlay",
+    "-p",
+    "-parallel",
+    "-pgo",
+    "-pkgdir",
+    "-tags",
+    "-timeout",
+    "-toolexec",
+    "-trace",
+})
+_NODE_TEST_VALUE_FLAGS = frozenset({
+    "--test-concurrency",
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-timeout",
+})
 
 
 class _Runner(StrEnum):
     PYTEST = auto()
     PLAYWRIGHT = auto()
     NODE_SCRIPT = auto()
+    NODE_TEST = auto()
     CARGO = auto()
+    GO = auto()
+
+
+# Output families whose passing evidence can verify each runner's flow.
+_RUNNER_FORMATS: dict[_Runner, frozenset[ResultFormat]] = {
+    _Runner.PYTEST: frozenset({ResultFormat.PYTEST}),
+    _Runner.PLAYWRIGHT: frozenset({ResultFormat.PLAYWRIGHT}),
+    _Runner.NODE_SCRIPT: frozenset({
+        ResultFormat.PLAYWRIGHT,
+        ResultFormat.JEST,
+        ResultFormat.VITEST,
+        ResultFormat.MOCHA,
+    }),
+    _Runner.NODE_TEST: frozenset({ResultFormat.TAP}),
+    _Runner.CARGO: frozenset({ResultFormat.CARGO}),
+    _Runner.GO: frozenset({ResultFormat.GO}),
+}
 
 
 def _has_positive_flow_expr(expr: str) -> bool:
@@ -188,6 +196,84 @@ def _is_cargo_flow(args: list[str]) -> bool:
     )
 
 
+def _is_go_flow(args: list[str]) -> bool:
+    has_flow = False
+    skip_next = False
+    expect_expr: str | None = None
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if expect_expr is not None:
+            flag, expect_expr = expect_expr, None
+            if _has_positive_flow_expr(arg):
+                if flag == "-skip":
+                    return False
+                has_flow = True
+            continue
+        if arg == "--":
+            break
+        flag, separator, value = arg.partition("=")
+        if flag in _GO_EXPR_FLAGS:
+            if separator:
+                if _has_positive_flow_expr(value):
+                    if flag == "-skip":
+                        return False
+                    has_flow = True
+            else:
+                expect_expr = flag
+            continue
+        if arg in _GO_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if _UNIT_MARKER.search(arg):
+            return False
+        if _FLOW_MARKER.search(arg):
+            has_flow = True
+    return has_flow
+
+
+def _is_node_test_flow(args: list[str]) -> bool:
+    has_flow = False
+    skip_next = False
+    expect_expr: str | None = None
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if expect_expr is not None:
+            flag, expect_expr = expect_expr, None
+            if _has_positive_flow_expr(arg):
+                if flag == "--test-skip-pattern":
+                    return False
+                has_flow = True
+            continue
+        if arg == "--":
+            break
+        flag, separator, value = arg.partition("=")
+        if flag in {"--test-name-pattern", "--test-skip-pattern"}:
+            if separator:
+                if _has_positive_flow_expr(value):
+                    if flag == "--test-skip-pattern":
+                        return False
+                    has_flow = True
+            else:
+                expect_expr = flag
+            continue
+        if arg in _NODE_TEST_VALUE_FLAGS:
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if _UNIT_MARKER.search(arg):
+            return False
+        if _FLOW_MARKER.search(arg):
+            has_flow = True
+    return has_flow
+
+
 def _extract_node_script(tokens: list[str]) -> tuple[str, list[str]] | None:
     match tokens:
         case ["npm" | "pnpm" | "yarn" | "bun", "run", script, *rest]:
@@ -230,39 +316,20 @@ def _classify_command(command: str) -> _Runner | None:
         return None
     match tokens:
         case ["python" | "python3", "-m", "pytest", *args] | ["pytest", *args]:
-            return _Runner.PYTEST if _is_pytest_flow(args) else None
+            runner = _Runner.PYTEST if _is_pytest_flow(args) else None
         case ["playwright", "test", *args] | ["yarn", "playwright", "test", *args]:
-            return _Runner.PLAYWRIGHT if _is_playwright_flow(args) else None
+            runner = _Runner.PLAYWRIGHT if _is_playwright_flow(args) else None
         case ["vitest" | "jest" | "mocha", *args]:
-            return _Runner.NODE_SCRIPT if _is_js_runner_flow(args) else None
+            runner = _Runner.NODE_SCRIPT if _is_js_runner_flow(args) else None
         case ["cargo", "test", *args]:
-            return _Runner.CARGO if _is_cargo_flow(args) else None
+            runner = _Runner.CARGO if _is_cargo_flow(args) else None
+        case ["go", "test", *args]:
+            runner = _Runner.GO if _is_go_flow(args) else None
+        case ["node", *args] if "--test" in args:
+            runner = _Runner.NODE_TEST if _is_node_test_flow(args) else None
         case _:
-            return _Runner.NODE_SCRIPT if _is_node_script_flow(tokens) else None
-
-
-def _has_pytest_pass(output: str) -> bool:
-    nodeids = [m.group("nodeid") for m in _PYTEST_VERBOSE_PASS.finditer(output)]
-    if nodeids:
-        return any(not _UNIT_MARKER.search(nodeid) for nodeid in nodeids)
-    return bool(_PYTEST_SUMMARY_PASS.search(output))
-
-
-def _has_passing_evidence(runner: _Runner, output: str) -> bool:
-    match runner:
-        case _Runner.PYTEST:
-            return _has_pytest_pass(output)
-        case _Runner.PLAYWRIGHT:
-            return bool(_PLAYWRIGHT_SUMMARY_PASS.search(output))
-        case _Runner.NODE_SCRIPT:
-            return bool(
-                _PLAYWRIGHT_SUMMARY_PASS.search(output)
-                or _JEST_SUMMARY_PASS.search(output)
-                or _VITEST_SUMMARY_PASS.search(output)
-                or _MOCHA_SUMMARY_PASS.search(output)
-            )
-        case _Runner.CARGO:
-            return bool(_CARGO_SUMMARY_PASS.search(output))
+            runner = _Runner.NODE_SCRIPT if _is_node_script_flow(tokens) else None
+    return runner
 
 
 def is_flow_command(command: str) -> bool:
@@ -275,7 +342,17 @@ def verifies_flow(command: str, output: str) -> bool:
     runner = _classify_command(command)
     if runner is None:
         return False
-    cleaned = _ANSI_RE.sub("", output)
-    if not cleaned.strip() or _FAILURE_RE.search(cleaned):
+    observation = CheckObservation.from_output(command, output)
+    if observation is None:
         return False
-    return _has_passing_evidence(runner, cleaned)
+    results = observation.results
+    # Skipped-only or zero-test runs never accredit a flow.
+    if results.failed or results.empty or not results.ran:
+        return False
+    if not results.passed_formats & _RUNNER_FORMATS[runner]:
+        return False
+    if runner is _Runner.PYTEST and results.passed:
+        # Verbose nodeids decide alone: at least one passing test must sit
+        # outside unit-test paths.
+        return any(not _UNIT_MARKER.search(line) for line in results.passed)
+    return True
