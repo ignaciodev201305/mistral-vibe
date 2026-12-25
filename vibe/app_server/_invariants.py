@@ -47,6 +47,7 @@ _MAX_EDITED_TOKENS = 128
 _MAX_CHECKS = 16
 _MAX_OUTPUT_SAMPLE = 8_000
 _MIN_KEYWORD_LEN = 4
+_MIN_STEM_TOKEN_LEN = 5
 _MIN_GENERIC_OVERLAP = 2
 _MIN_PATH_TOKEN_LEN = 2
 
@@ -115,7 +116,17 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             r"compatible\w*|no breaking change\w*|no regression\w*|sin regresion\w*|"
             r"preserve existing|preservar existente\w*|mantener compatib\w*)\b"
         ),
-        frozenset({"compat", "regress", "retrocompat", "breaking"}),
+        frozenset({
+            "compat",
+            "regress",
+            "retrocompat",
+            "breaking",
+            "preserv",
+            "legacy",
+            "existing",
+            "backward",
+            "fallback",
+        }),
     ),
     (
         "idempotency",
@@ -152,6 +163,10 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             "corrupt",
             "durab",
             "consisten",
+            "preserv",
+            "retain",
+            "persist",
+            "intact",
         }),
     ),
     (
@@ -161,7 +176,21 @@ _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
             r"prevent injection|evitar inyeccion|never bypass|"
             r"nunca omitir.*permis\w*|nunca saltear|no leak\w*)\b"
         ),
-        frozenset({"secret", "leak", "inject", "bypass", "sanitiz", "filtrar"}),
+        frozenset({
+            "secret",
+            "leak",
+            "inject",
+            "bypass",
+            "sanitiz",
+            "filtrar",
+            "redact",
+            "mask",
+            "forbid",
+            "deny",
+            "auth",
+            "permis",
+            "escape",
+        }),
     ),
     (
         "constraint",
@@ -357,6 +386,76 @@ _DRAFT_NEGATION_RE = re.compile(
     r"pued(?:e|en) perder|could lose|may lose|loses data|drops data)\b"
 )
 
+# Workflow instructions about the agent's own process (commits, pushes, file
+# formats) describe how to work, not invariants of the code under change.
+# They fold to accent-free lowercase text, so accents never reach this regex.
+_OPERATIONAL_RE = re.compile(
+    r"\bno\s+hagas?\s+(?:commit\w*|push\w*)\b"
+    r"|\bno\s+(?:commite\w*|comite\w*|commit\w*)\b"
+    r"|\bno\s+push\b"
+    r"|\bsin\s+(?:commits?\b|push\b|commite\w*)"
+    r"|\bwithout\s+(?:committing|commits?\b|pushing|commit\b|push\b)"
+    r"|\bdo\s+not\s+(?:commit\w*|push\w*)\b"
+    r"|\bdon't\s+(?:commit\w*|push\w*)\b"
+    r"|\bnever\s+(?:commit\w*|push\w*)\b"
+    r"|\bno\s+(?:crees|crear)\b[^.!?]{0,60}\.md\b"
+    r"|\bdo\s+not\s+create\b[^.!?]{0,60}\.md\b"
+)
+
+# Bounded ES->EN technical vocabulary so a Spanish invariant can be credited
+# by an English-named check (and vice versa through stemming). Keys are folded.
+_ES_EN_KEYWORDS: dict[str, str] = {
+    "grafo": "graph",
+    "estudio": "study",
+    "sesion": "session",
+    "flujo": "flow",
+    "prueba": "test",
+    "registro": "record",
+    "archivo": "file",
+    "comando": "command",
+    "orden": "order",
+    "respuesta": "response",
+    "permiso": "permission",
+    "usuario": "user",
+    "esquema": "schema",
+    "paquete": "package",
+    "hilo": "thread",
+    "cola": "queue",
+    "reintento": "retry",
+    "limite": "limit",
+    "ventana": "window",
+    "contexto": "context",
+    "agente": "agent",
+    "herramienta": "tool",
+    "mensaje": "message",
+    "memoria": "memory",
+    "contrato": "contract",
+    "modelo": "model",
+    "servidor": "server",
+    "cliente": "client",
+    "politica": "policy",
+    "regla": "rule",
+    "evidencia": "evidence",
+    "verificacion": "verif",
+    "bloqueo": "lock",
+    "prefijo": "prefix",
+    "sufijo": "suffix",
+    "ruta": "path",
+    "directorio": "dir",
+    "omitida": "skip",
+    "vacio": "empty",
+    "cache": "cache",
+    "prompt": "prompt",
+}
+
+
+def _keyword_stem(token: str) -> str:
+    if len(token) >= _MIN_STEM_TOKEN_LEN and token.endswith("es"):
+        return token[:-2]
+    if len(token) >= _MIN_STEM_TOKEN_LEN and token.endswith("s"):
+        return token[:-1]
+    return token
+
 
 def _fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFD", text)
@@ -539,6 +638,12 @@ def extract_invariants(prompt: str) -> dict[str, Invariant]:
             if index not in forced:
                 continue
             category = "constraint"
+        if (
+            index not in forced
+            and category == "constraint"
+            and _OPERATIONAL_RE.search(folded)
+        ):
+            continue
         seen_folded.add(folded)
         bounded = cleaned[:_MAX_TEXT_CHARS]
         inv_id = f"I{len(result) + 1}"
@@ -597,13 +702,25 @@ def _matches_invariant_terms(folded_text: str, inv: Invariant) -> bool:
                 return True
         return False
     tokens = set(_WORD_RE.findall(folded_text)) | subtokens
-    overlap = tokens & inv.keywords
-    if not overlap:
+    normalized_tokens = tokens | {_keyword_stem(token) for token in tokens}
+    credited: set[str] = set()
+    for keyword in inv.keywords:
+        stem = _keyword_stem(keyword)
+        variants = {keyword, stem}
+        mapped = _ES_EN_KEYWORDS.get(keyword) or _ES_EN_KEYWORDS.get(stem)
+        if mapped:
+            variants.add(mapped)
+            variants.add(_keyword_stem(mapped))
+        if variants & normalized_tokens or (
+            mapped is not None and any(token.startswith(mapped) for token in tokens)
+        ):
+            credited.add(keyword)
+    if not credited:
         return False
     # For generic constraint invariants without domain category terms, require
     # stronger lexical overlap to avoid crediting unrelated tests.
     if len(inv.keywords) >= _MIN_GENERIC_OVERLAP:
-        return len(overlap) >= _MIN_GENERIC_OVERLAP
+        return len(credited) >= _MIN_GENERIC_OVERLAP
     return True
 
 
@@ -813,7 +930,12 @@ class InvariantTracker:
         # test directory, skipped siblings or aggregate suite labels.
         names = []
         for line in lines:
-            name = line.split("::")[-1].rsplit("/", 1)[-1]
+            if "::" in line:
+                # Everything after the first "::" (class and method); the
+                # file path before it must not credit an invariant by name.
+                name = line.split("::", 1)[1].replace("::", " ")
+            else:
+                name = line.rsplit("/", 1)[-1]
             name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
             names.append(_fold(name).replace("_", " ").replace("-", " "))
         covered: dict[str, set[int]] = {}

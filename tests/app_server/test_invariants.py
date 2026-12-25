@@ -328,3 +328,110 @@ def test_format_invariants_instructions_lists_ids_and_categories() -> None:
     invariants = extract_invariants("Writes must be atomic.")
     text = format_invariants_instructions(invariants)
     assert "I1 [atomicity]: Writes must be atomic." in text
+
+
+def test_operational_workflow_instructions_do_not_create_invariants() -> None:
+    assert extract_invariants("pero sin commits") == {}
+    assert extract_invariants("no hagas commit ni push") == {}
+    assert extract_invariants("Never commit.") == {}
+    assert extract_invariants("Must never commit.") == {}
+    assert extract_invariants("do not commit") == {}
+    assert extract_invariants("without committing") == {}
+    assert extract_invariants("No crees ningún archivo .md y sin commits.") == {}
+    assert extract_invariants("sin push") == {}
+
+    prompt = (
+        "- pero sin commits\n- No hagas commit ni push.\n- Writes must be atomic.\n"
+    )
+    invariants = extract_invariants(prompt)
+    assert list(invariants) == ["I1"]
+    assert invariants["I1"].category == "atomicity"
+
+    completion = EvidenceCompletion(
+        invariant_driven=True,
+        prompt="Update store.py pero sin commits. Writes must be atomic.",
+    )
+    completion.record(
+        "w1", "write_file", {"path": "store.py", "content": "x = 1"}, "ok", False
+    )
+    completion.record(
+        "c1",
+        "bash",
+        {"command": "pytest tests/test_store.py"},
+        "test_atomic_write PASSED\n1 passed",
+        False,
+    )
+    assert completion.evaluate(_answer("Done.", checks=["c1"])).reason == "verified"
+
+    explicit = extract_invariants("## Invariantes\n- sin commits")
+    assert list(explicit) == ["I1"]
+    assert explicit["I1"].category == "constraint"
+
+
+def test_spanish_invariant_credited_by_english_test_class_name() -> None:
+    prompt = "Update cache.py. Nunca romper la caché del grafo de estudio."
+    invariants = extract_invariants(prompt)
+    assert invariants["I1"].category == "constraint"
+    assert {"cache", "grafo", "estudio"} <= invariants["I1"].keywords
+
+    completion = EvidenceCompletion(invariant_driven=True, prompt=prompt)
+    completion.record(
+        "w1", "write_file", {"path": "cache.py", "content": "x = 1"}, "ok", False
+    )
+    completion.record(
+        "c1",
+        "bash",
+        {"command": "pytest -v"},
+        "tests/test_session_study_graph_cache.py::TestStudyGraphCache"
+        "::test_preserves_cache_entries PASSED\n1 passed",
+        False,
+    )
+    assert completion.evaluate(_answer("Done.", checks=["c1"])).reason == "verified"
+
+    plural = EvidenceCompletion(
+        invariant_driven=True,
+        prompt="Update cache.py. Nunca romper las sesiones del grafo.",
+    )
+    plural.record(
+        "w1", "write_file", {"path": "cache.py", "content": "x = 1"}, "ok", False
+    )
+    plural.record(
+        "c1",
+        "bash",
+        {"command": "pytest"},
+        "test_graph_session PASSED\n1 passed",
+        False,
+    )
+    assert plural.evaluate(_answer("Done.", checks=["c1"])).reason == "verified"
+
+
+def test_test_class_name_credits_invariant_but_filename_does_not() -> None:
+    by_class = EvidenceCompletion(
+        invariant_driven=True, prompt="Update atomic.py. Writes must be atomic."
+    )
+    by_class.record(
+        "w1", "write_file", {"path": "atomic.py", "content": "x = 1"}, "ok", False
+    )
+    by_class.record(
+        "c1",
+        "bash",
+        {"command": "pytest"},
+        "tests/test_crash.py::TestAtomicity::test_handles_crash PASSED\n1 passed",
+        False,
+    )
+    assert by_class.evaluate(_answer("Done.", checks=["c1"])).reason == "verified"
+
+    by_filename = EvidenceCompletion(
+        invariant_driven=True, prompt="Update atomic.py. Writes must be atomic."
+    )
+    by_filename.record(
+        "w1", "write_file", {"path": "atomic.py", "content": "x = 1"}, "ok", False
+    )
+    by_filename.record(
+        "c1",
+        "bash",
+        {"command": "pytest"},
+        "test_atomic.py::test_help PASSED [100%]\n1 passed",
+        False,
+    )
+    assert by_filename.evaluate(_answer("Done.", checks=["c1"])).action == "retry"
