@@ -658,3 +658,23 @@ def test_skipped_only_and_zero_runs_have_no_passed_formats() -> None:
         result = parse_test_results(output)
         assert result.passed_formats == frozenset(), output
         assert result.ran is False, output
+
+
+def test_pytest_xdist_and_failure_like_param_ids_parse_as_passed() -> None:
+    output = "\n".join([
+        "[gw0] [ 50%] PASSED tests/test_a.py::test_case[1 failed, 1 passed in 0.12s]",
+        "tests/test_a.py::test_case[test result: FAILED. 1 passed] PASSED [100%]",
+        "2 passed in 0.10s",
+    ])
+    result = parse_test_results(output)
+    assert result.ran is True
+    assert result.failed is False
+    assert result.empty is False
+    assert len(result.passed) == 2
+
+
+def test_cargo_short_failed_summary_is_recognized_as_failed() -> None:
+    result = parse_test_results(
+        "test_atomic ... ok\ntest result: FAILED. 1 passed; 1 failed\n"
+    )
+    assert result.failed is True

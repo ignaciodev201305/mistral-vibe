@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -96,6 +97,124 @@ def _negative(output: str) -> bool:
             for key in ("exit_code", "returncode", "failed", "failures")
         )
     )
+
+
+def _check_passed(observation: CheckObservation, output: str, failed: bool) -> bool:
+    """Decide whether a recorded check counts as passing evidence."""
+    results = observation.results
+    if observation.kind == CheckKind.TEST and (
+        results.ran or results.failed or results.empty
+    ):
+        # Recognized test runner output is authoritative: verbose / xdist
+        # runners echo failure-like strings inside scheduled or passing test
+        # IDs, so raw free-text regexes must not override structured results.
+        return not (failed or results.failed or results.empty)
+    return not (failed or results.failed or results.empty or _negative(output))
+
+
+_TRAILING_REDIRECT_RE = re.compile(r"[ \t]+2>&1$")
+_FORMAT_FLAG_EXACT = frozenset({"--quiet", "--verbose", "--no-header"})
+_FORMAT_FLAG_VALUE = frozenset({"--color", "--tb"})
+_FORMAT_FLAG_RE = re.compile(r"^-(?:q+|v+)$")
+_ATTACHED_ADDOPTS = "-oaddopts="
+
+
+def _is_format_flag(token: str) -> bool:
+    """Whether a token only alters presentation, never which tests run."""
+    return (
+        token in _FORMAT_FLAG_EXACT
+        or _FORMAT_FLAG_RE.fullmatch(token) is not None
+        or token.startswith("--color=")
+        or token.startswith("--tb=")
+    )
+
+
+def _format_only_addopts(value: str) -> bool:
+    """Whether an `-o addopts=` override cannot change the executed suite."""
+    parts = value.split()
+    if not parts:
+        return False
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        if _is_format_flag(part):
+            index += 1
+        elif part in _FORMAT_FLAG_VALUE and index + 1 < len(parts):
+            index += 2
+        else:
+            return False
+    return True
+
+
+def _drop_format_flags(tokens: list[str]) -> list[str]:
+    """Remove presentation-only flags, keeping targets, filters and env.
+
+    Anything that can narrow or change the executed suite (`-k`, `-m`,
+    target files, environment assignments, `-o` settings whose value is not
+    purely presentational) stays in the result, so a narrower or different
+    rerun can never produce the key of a recorded failure.
+    """
+    kept: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            kept.extend(tokens[index:])
+            break
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if _is_format_flag(token):
+            index += 1
+            continue
+        if token in _FORMAT_FLAG_VALUE and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token == "-pno:randomly":
+            index += 1
+            continue
+        if token == "-p" and following == "no:randomly":
+            index += 2
+            continue
+        if token == "-o" and following.startswith("addopts="):
+            if _format_only_addopts(following[len("addopts=") :]):
+                index += 2
+                continue
+        elif token.startswith(_ATTACHED_ADDOPTS) and _format_only_addopts(
+            token[len(_ATTACHED_ADDOPTS) :]
+        ):
+            index += 1
+            continue
+        kept.append(token)
+        index += 1
+    return kept
+
+
+def _failure_key(command: str) -> str:
+    """Normalize a check command as the key for failed-check tracking.
+
+    Only presentation and verbosity flags are ignored, so rerunning the same
+    targets with different formatting clears the entry. Setup segments,
+    environment assignments, wrappers, targets and filters stay in the key:
+    a different directory, suite or narrower filter can never clear a
+    recorded failure.
+    """
+    stripped = command.strip()
+    if "\n" in stripped:
+        lines = [line.strip() for line in stripped.split("\n") if line.strip()]
+        *setup, segment = lines
+        separator = "\n"
+    else:
+        parts = [part.strip() for part in stripped.split("&&")]
+        *setup, segment = parts
+        separator = " && "
+    if not segment:
+        return stripped
+    segment = _TRAILING_REDIRECT_RE.sub("", segment.rstrip(), count=1)
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return stripped
+    runner = shlex.join(_drop_format_flags(tokens))
+    return separator.join([*setup, runner])
 
 
 _INCOMPLETE = {"partial", "failed", "blocked", "unverified"}
@@ -228,6 +347,7 @@ class EvidenceCompletion:
         self._last_invalidated: list[CheckRecord] = []
         self._failed: dict[str, str] = {}
         self._retry_reason: str | None = None
+        self._retry_kind: str | None = None
         self._last_gap: str | None = None
         self._description = ""
 
@@ -410,7 +530,7 @@ class EvidenceCompletion:
         if observation is None:
             return False
         results = observation.results
-        passed = not (failed or results.failed or results.empty or _negative(output))
+        passed = _check_passed(observation, output, failed)
         if self._invariants is not None:
             self._invariants.record(
                 call_id,
@@ -444,13 +564,13 @@ class EvidenceCompletion:
                 observation=observation,
             )
         # A different passing suite cannot clear a failed counterexample.
-        runner = re.sub(r"[ \t]+2>&1$", "", command)
+        key = _failure_key(command)
         if passed:
             if self._trace is not None:
                 self._trace.checked(call_id, output)
-            self._failed.pop(runner, None)
+            self._failed.pop(key, None)
         elif not results.empty or failed or results.failed:
-            self._failed[runner] = call_id
+            self._failed[key] = call_id
         return passed
 
     def evaluate(self, text: str) -> Decision:
@@ -754,11 +874,18 @@ class EvidenceCompletion:
     def _problem(self, reason: str, detail: str) -> Decision:
         self._last_gap = detail
         if self._retry_reason is not None:
-            summary = self._incomplete_summary(
-                _pending_details([self._retry_reason, detail])
-            )
+            pending = [self._retry_reason, detail]
+            if self._retry_kind in {"format", "missing"} and reason not in {
+                "format",
+                "missing",
+            }:
+                # The corrected envelope already resolved the earlier format
+                # problem; only the current blocker belongs in the fallback.
+                pending = [detail]
+            summary = self._incomplete_summary(_pending_details(pending))
             return Decision("replace", summary, "exhausted")
         self._retry_reason = detail
+        self._retry_kind = reason
         if reason not in {"format", "missing"}:
             if self._trace is not None:
                 self._trace.invalidate()

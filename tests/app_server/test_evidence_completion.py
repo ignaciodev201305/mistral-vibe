@@ -1035,3 +1035,163 @@ def test_missing_plan_rows_after_correction_do_not_replace_original_blocker() ->
     assert "No Evidence IDs." in state.pending
     assert "P1:" in decision.text and "P2:" in decision.text
     assert "Work itself" not in decision.text
+
+
+def test_verbose_pytest_ids_with_failure_like_text_still_count_as_passed() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+    output = "\n".join([
+        "scheduling tests via LoadGroupScheduling",
+        "tests/test_flow.py::test_flow[1 failed, 1 passed in 0.12s]",
+        "tests/test_flow.py::test_flow[test result: FAILED. 1 passed; 1 failed]",
+        "[gw0] [ 25%] PASSED tests/test_flow.py::test_flow[1 failed, 1 passed in 0.12s]",
+        "[gw1] [ 50%] PASSED tests/test_flow.py::test_flow[test result: FAILED. 1 passed; 1 failed]",
+        "tests/test_flow.py::test_flow[1 failed, 1 passed in 0.12s] PASSED [ 75%]",
+        "tests/test_flow.py::test_flow[--- FAIL: TestFlow] PASSED [100%]",
+        "============================== 504 passed in 10.52s ==============================",
+    ])
+
+    assert completion.record(
+        "chk-vv", "bash", {"command": "pytest tests/test_flow.py -vvvv"}, output, False
+    )
+
+    record = completion.check_record("chk-vv")
+    assert record is not None and record.passed
+    assert completion._failed == {}
+    decision = completion.evaluate(_answer("Verified.", checks=["chk-vv"]))
+    assert decision.action == "replace"
+    assert decision.reason == "verified"
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("tsc --noEmit", "1 failed"),
+        ("python tests/test_smoke.py", "FAILED"),
+        (
+            "python -m build",
+            "Successfully built demo-1.tar.gz and demo-1-py3-none-any.whl\n1 failed",
+        ),
+        ("pytest tests/test_a.py", "FAIL: boom"),
+        ("pytest tests/test_a.py", '{"outcome": "failure", "exit_code": 0}'),
+    ],
+    ids=[
+        "static",
+        "script",
+        "build",
+        "test-unrecognized-text",
+        "test-unrecognized-json",
+    ],
+)
+def test_negative_output_still_blocks_non_test_kinds_and_unrecognized_runs(
+    command: str, output: str
+) -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+
+    assert not completion.record("chk", "bash", {"command": command}, output, False)
+
+    record = completion.check_record("chk")
+    assert record is not None and not record.passed
+    assert completion._failed
+
+
+def test_format_only_rerun_clears_a_recorded_failure() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+    failing = "tests/test_a.py::test_one FAILED\n1 failed"
+    passing = (
+        "tests/test_a.py::test_one PASSED\ntests/test_b.py::test_two PASSED\n2 passed"
+    )
+    assert not completion.record(
+        "red",
+        "bash",
+        {"command": "pytest tests/test_a.py tests/test_b.py -q -p no:randomly"},
+        failing,
+        False,
+    )
+    assert len(completion._failed) == 1
+
+    assert completion.record(
+        "green",
+        "bash",
+        {
+            "command": (
+                'pytest tests/test_a.py tests/test_b.py -vvvv --color no --tb short -o addopts="-vv --color=no"'
+            )
+        },
+        passing,
+        False,
+    )
+
+    assert completion._failed == {}
+
+
+def test_narrower_or_different_rerun_never_clears_a_recorded_failure() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+    assert not completion.record(
+        "red",
+        "bash",
+        {"command": "pytest tests/test_a.py tests/test_b.py"},
+        "tests/test_a.py::test_one FAILED\n1 failed",
+        False,
+    )
+    assert len(completion._failed) == 1
+    passing = "tests/test_a.py::test_one PASSED\n1 passed"
+
+    for call_id, command in [
+        ("fewer-targets", "pytest tests/test_a.py"),
+        ("keyword-filter", "pytest tests/test_a.py tests/test_b.py -k foo"),
+        (
+            "addopts-filter",
+            'pytest tests/test_a.py tests/test_b.py -o addopts="-k foo"',
+        ),
+        ("other-directory", "cd sub && pytest tests/test_a.py tests/test_b.py"),
+        ("other-suite", "pytest tests/test_c.py"),
+        ("other-runner", "python -m pytest tests/test_a.py tests/test_b.py"),
+        ("other-env", "CI=true pytest tests/test_a.py tests/test_b.py"),
+    ]:
+        assert completion.record(call_id, "bash", {"command": command}, passing, False)
+        assert len(completion._failed) == 1, command
+
+    assert completion.record(
+        "fixed",
+        "bash",
+        {"command": "pytest tests/test_a.py tests/test_b.py -q"},
+        "tests/test_a.py::test_one PASSED\ntests/test_b.py::test_two PASSED\n2 passed",
+        False,
+    )
+    assert completion._failed == {}
+
+
+def test_resolved_format_retry_is_not_dragged_into_the_exhausted_fallback() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+    _record_bash(completion, "check-1")
+
+    first = completion.evaluate("Done.\n<vibe-evidence>not json</vibe-evidence>")
+    assert first.action == "retry"
+    assert first.reason == "format"
+
+    second = completion.evaluate(_answer("Done.", checks=["check-unknown"]))
+
+    assert second.action == "replace"
+    assert second.reason == "exhausted"
+    assert "Partial result" in second.text
+    assert "Invalid evidence JSON" not in second.text
+    assert "check-unknown" in second.text
+
+
+def test_unresolved_format_retry_still_reports_the_format_problem() -> None:
+    completion = EvidenceCompletion()
+    _record_edit(completion)
+    _record_bash(completion, "check-1")
+
+    first = completion.evaluate("Done.\n<vibe-evidence>not json</vibe-evidence>")
+    assert first.reason == "format"
+    second = completion.evaluate("Done.\n<vibe-evidence>still not json</vibe-evidence>")
+
+    assert second.action == "replace"
+    assert second.reason == "exhausted"
+    assert "Invalid evidence JSON" in second.text

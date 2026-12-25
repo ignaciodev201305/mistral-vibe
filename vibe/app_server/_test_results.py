@@ -44,7 +44,7 @@ _GO_NO_FILES_RE = re.compile(r"^\?\s+\S+\s+\[no test files\]")
 _GO_NO_TESTS = "testing: warning: no tests to run"
 
 _CARGO_SUMMARY_RE = re.compile(
-    r"^test result:\s+(ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored"
+    r"^test result:\s+(ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed(?:;\s+(\d+) ignored)?"
 )
 _CARGO_RUNNING_ZERO_RE = re.compile(r"^running 0 tests?\b")
 _CARGO_TEST_RE = re.compile(r"^test\s+.+\s+\.\.\.\s+(ok|FAILED|ignored)$")
@@ -62,9 +62,11 @@ _PYTEST_SEGMENT_RE = re.compile(r"(\d+) (\w+)")
 _PYTEST_DURATION_RE = re.compile(r"\s+in\s+[\d.]+s(?:\s+\([^)]*\))?$")
 _PYTEST_COLLECTED_ZERO_RE = re.compile(r"^collected 0 items?$")
 _PYTEST_ERROR_COLLECTING_RE = re.compile(r"^ERROR collecting\b")
-_PYTEST_SHORT_RE = re.compile(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(.+)$")
+_PYTEST_SHORT_RE = re.compile(
+    r"^(?:\[gw\d+\]\s+(?:\[\s*\d+%\]\s+)?)?(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(.+)$"
+)
 _PYTEST_VERBOSE_RE = re.compile(
-    r"^(.+?)\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s+.*)?$"
+    r"^(.+)\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s+(?:\[\s*\d+%\]|\([^)]*\)))?$"
 )
 _PYTEST_BARE_TEST_RE = re.compile(r"test_[\w.\[\]-]+")
 
@@ -246,7 +248,7 @@ def _cargo_line(state: _State, line: str) -> bool:
         failed = int(match[3])
         state.passed_total += passed
         state.failed_total += failed
-        state.skipped_total += int(match[4])
+        state.skipped_total += int(match[4] or 0)
         if passed > 0:
             state.passed_formats.add(ResultFormat.CARGO)
         if match[1] == "FAILED":
